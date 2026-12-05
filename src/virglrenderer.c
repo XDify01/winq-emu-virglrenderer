@@ -37,6 +37,8 @@
 #include "mman_win32.h"
 #include <windows.h>
 #include <timeapi.h>
+#include <epoxy/wgl.h>
+#include "winq_dbg.h"
 #endif
 
 #include "pipe/p_state.h"
@@ -634,6 +636,20 @@ static void destroy_gl_context(virgl_renderer_gl_context ctx)
    state.cbs->destroy_gl_context(state.cookie, ctx);
 }
 
+#ifdef _WIN32
+/* WINQ: GL entry points are per WGL context, and epoxy resolves them lazily.
+ * The context is made current by the caller (QEMU/SDL), not through epoxy,
+ * so epoxy must be told, or a pointer resolved for another context (or with
+ * none current) can be used, e.g. a NULL glBindTransformFeedback on reset. */
+static void winq_after_make_current(virgl_renderer_gl_context ctx, int ret)
+{
+   epoxy_handle_external_wglMakeCurrent();
+   if (winq_dbg_enabled())
+      fprintf(stderr, "[ctxdbg] make_current ctx=%p ret=%d hglrc=%p\n",
+              (void *)ctx, ret, (void *)wglGetCurrentContext());
+}
+#endif
+
 static int make_current(virgl_renderer_gl_context ctx)
 {
    int ret;
@@ -642,6 +658,9 @@ static int make_current(virgl_renderer_gl_context ctx)
       return vrend_winsys_make_context_current(ctx);
 
    ret = state.cbs->make_current(state.cookie, 0, ctx);
+#ifdef _WIN32
+   winq_after_make_current(ctx, ret);
+#endif
    if (ret && state.cbs->version >= 4) {
       virgl_error("%s: Error switching context: %d\n", __func__, ret);
       assert(!ret && "Failed to switch GL context");
@@ -684,6 +703,9 @@ static int make_current_surfaceless(virgl_renderer_gl_context ctx)
       return vrend_winsys_make_context_current(ctx);
 
    ret = state.cbs->make_current(state.cookie, 0, ctx);
+#ifdef _WIN32
+   winq_after_make_current(ctx, ret);
+#endif
    if (ret && state.cbs->version >= 4) {
       virgl_error("%s: Error switching surfaceless context: %d\n",
                   __func__, ret);
