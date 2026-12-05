@@ -7899,7 +7899,9 @@ static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
    glDeleteVertexArrays(1, &sub->vaoid);
    glBindVertexArray(0);
 
-   if (sub->current_so)
+   /* glBindTransformFeedback needs transform_feedback2, as at every other
+    * call site; without it the entry point can be NULL (WINQ reboot crash). */
+   if (sub->current_so && has_feature(feat_transform_feedback2))
       glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
 
    list_for_each_entry_safe(struct vrend_streamout_object, obj, &sub->streamout_list, head)
