@@ -24,7 +24,7 @@
  * real (original) proc table entries.  We maintain a small table of
  * active devices for this purpose.
  */
-#define VKR_WIN32_MAX_DEVICES 8
+#define VKR_WIN32_MAX_DEVICES 64
 
 struct vkr_win32_device_entry {
    VkDevice handle;

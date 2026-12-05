@@ -4,12 +4,15 @@
  */
 
 #include "vkr_common.h"
+#include "winq_dbg.h"
 
 #include "venus-protocol/vn_protocol_renderer_info.h"
 #include "virtgpu_drm.h"
 #include "venus_hw.h"
 
 #include "vkr_context.h"
+#include <stdio.h>
+#define BLOBDBG(...) do { if (!winq_dbg_enabled()) break; fprintf(stderr, "[blobdbg] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
 struct vkr_renderer_state {
    const struct vkr_renderer_callbacks *cbs;
@@ -186,8 +189,10 @@ vkr_renderer_create_resource(uint32_t ctx_id,
    assert(blob_size);
 
    struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
-   if (!ctx)
+   if (!ctx) {
+      BLOBDBG("renderer: no context %u for res %u", ctx_id, res_id);
       return false;
+   }
 
    struct virgl_context_blob blob;
    if (!vkr_context_create_resource(ctx, res_id, blob_id, blob_size, blob_flags, &blob))
@@ -200,7 +205,12 @@ vkr_renderer_create_resource(uint32_t ctx_id,
    *out_res_fd = blob.u.fd;
    *out_map_info = blob.map_info;
 
+#ifdef _WIN32
+   /* shim dma-bufs carry vulkan_info too (see export_blob) */
+   if (blob.type == VIRGL_RESOURCE_FD_OPAQUE || blob.type == VIRGL_RESOURCE_FD_DMABUF) {
+#else
    if (blob.type == VIRGL_RESOURCE_FD_OPAQUE) {
+#endif
       assert(out_vulkan_info);
       *out_vulkan_info = blob.vulkan_info;
    }

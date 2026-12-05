@@ -23,8 +23,10 @@
  **************************************************************************/
 
 #include "vkr_allocator.h"
+#include "winq_dbg.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -59,6 +61,9 @@ struct vkr_inst_proc_table {
    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
    PFN_vkCreateDevice CreateDevice;
    PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
+#ifdef _WIN32
+   PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+#endif
 };
 
 struct vkr_dev_proc_table {
@@ -67,6 +72,25 @@ struct vkr_dev_proc_table {
    PFN_vkFreeMemory FreeMemory;
    PFN_vkMapMemory MapMemory;
    PFN_vkUnmapMemory UnmapMemory;
+#ifdef _WIN32
+   PFN_vkCreateBuffer CreateBuffer;
+   PFN_vkDestroyBuffer DestroyBuffer;
+   PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
+   PFN_vkBindBufferMemory BindBufferMemory;
+   PFN_vkCreateCommandPool CreateCommandPool;
+   PFN_vkDestroyCommandPool DestroyCommandPool;
+   PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
+   PFN_vkResetCommandBuffer ResetCommandBuffer;
+   PFN_vkBeginCommandBuffer BeginCommandBuffer;
+   PFN_vkEndCommandBuffer EndCommandBuffer;
+   PFN_vkCmdCopyBuffer CmdCopyBuffer;
+   PFN_vkGetDeviceQueue GetDeviceQueue;
+   PFN_vkQueueSubmit QueueSubmit;
+   PFN_vkCreateFence CreateFence;
+   PFN_vkDestroyFence DestroyFence;
+   PFN_vkWaitForFences WaitForFences;
+   PFN_vkResetFences ResetFences;
+#endif
 };
 
 struct vkr_opaque_fd_mem_info {
@@ -76,6 +100,19 @@ struct vkr_opaque_fd_mem_info {
    VkDeviceMemory device_memory;
    uint32_t res_id;
    uint64_t size;
+
+#ifdef _WIN32
+   /* shadow copy for device-local (not host-visible) memory */
+   bool shadow;
+   VkBuffer src_buf;
+   VkBuffer dst_buf;
+   VkDeviceMemory dst_mem;
+   VkCommandPool pool;
+   VkCommandBuffer cmd;
+   VkFence fence;
+   VkQueue queue;
+   bool recorded;
+#endif
 
    struct list_head head;
 };
@@ -88,6 +125,9 @@ static struct vkr_allocator {
    VkPhysicalDevice physical_devices[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
    VkDevice devices[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
    uint8_t device_uuids[VKR_ALLOCATOR_MAX_DEVICE_COUNT][VK_UUID_SIZE];
+#ifdef _WIN32
+   VkPhysicalDeviceMemoryProperties mem_props[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
+#endif
    uint32_t device_count;
 
    struct list_head memories;
@@ -99,6 +139,20 @@ static bool vkr_allocator_initialized;
 static void
 vkr_allocator_free_memory(struct vkr_opaque_fd_mem_info *mem_info)
 {
+#ifdef _WIN32
+   struct vkr_dev_proc_table *svk = mem_info->vk;
+   VkDevice sdev = mem_info->device;
+   if (mem_info->fence)
+      svk->DestroyFence(sdev, mem_info->fence, NULL);
+   if (mem_info->pool)
+      svk->DestroyCommandPool(sdev, mem_info->pool, NULL);
+   if (mem_info->src_buf)
+      svk->DestroyBuffer(sdev, mem_info->src_buf, NULL);
+   if (mem_info->dst_buf)
+      svk->DestroyBuffer(sdev, mem_info->dst_buf, NULL);
+   if (mem_info->dst_mem)
+      svk->FreeMemory(sdev, mem_info->dst_mem, NULL);
+#endif
    mem_info->vk->FreeMemory(mem_info->device, mem_info->device_memory, NULL);
    list_del(&mem_info->head);
    free(mem_info);
@@ -120,8 +174,11 @@ static struct vkr_opaque_fd_mem_info *
 vkr_allocator_allocate_memory(struct virgl_resource *res)
 {
    const uint32_t idx = vkr_allocator_get_dev_idx(res);
-   if (idx == VKR_ALLOCATOR_MAX_DEVICE_COUNT)
+   if (idx == VKR_ALLOCATOR_MAX_DEVICE_COUNT) {
+      if (winq_dbg_enabled())
+         fprintf(stderr, "[blobdbg] allocator: res %u no device for uuid\n", res->res_id);
       return NULL;
+   }
 
    VkDevice dev_handle = vkr_allocator.devices[idx];
    if (dev_handle == VK_NULL_HANDLE)
@@ -130,7 +187,16 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
    struct vkr_dev_proc_table *vk = &vkr_allocator.proc_tables[idx];
 
    int fd = -1;
-   if (virgl_resource_export_fd(res, &fd) != VIRGL_RESOURCE_FD_OPAQUE) {
+   const enum virgl_resource_fd_type exp_type = virgl_resource_export_fd(res, &fd);
+#ifdef _WIN32
+   /* shim dma-bufs are opaque Win32 handles too */
+   const bool importable = exp_type == VIRGL_RESOURCE_FD_OPAQUE ||
+                           (exp_type == VIRGL_RESOURCE_FD_DMABUF && fd >= 0 &&
+                            os_fd_is_handle_token(fd));
+#else
+   const bool importable = exp_type == VIRGL_RESOURCE_FD_OPAQUE;
+#endif
+   if (!importable) {
       if (fd >= 0)
          os_close_fd(fd);
       return NULL;
@@ -172,7 +238,12 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
 #endif
 
    VkDeviceMemory mem_handle;
-   if (vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle) != VK_SUCCESS) {
+   VkResult imp_ret = vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle);
+   if (winq_dbg_enabled())
+      fprintf(stderr, "[blobdbg] allocator: import res %u type %u size %llu ret %d\n",
+           res->res_id, res->vulkan_info.memory_type_index,
+           (unsigned long long)res->vulkan_info.allocation_size, imp_ret);
+   if (imp_ret != VK_SUCCESS) {
 #ifdef _WIN32
       CloseHandle(dup_handle);
 #endif
@@ -193,6 +264,11 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
    mem_info->device_memory = mem_handle;
    mem_info->res_id = res->res_id;
    mem_info->size = res->vulkan_info.allocation_size;
+#ifdef _WIN32
+   mem_info->shadow =
+      !(vkr_allocator.mem_props[idx].memoryTypes[res->vulkan_info.memory_type_index]
+           .propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+#endif
 
    list_addtail(&mem_info->head, &vkr_allocator.memories);
 
@@ -234,6 +310,9 @@ vkr_allocator_inst_proc_table_init(VkInstance inst_handle,
    vk->GetPhysicalDeviceProperties2 = VN_GIPA(vkGetPhysicalDeviceProperties2);
    vk->CreateDevice = VN_GIPA(vkCreateDevice);
    vk->GetDeviceProcAddr = VN_GIPA(vkGetDeviceProcAddr);
+#ifdef _WIN32
+   vk->GetPhysicalDeviceMemoryProperties = VN_GIPA(vkGetPhysicalDeviceMemoryProperties);
+#endif
 #undef VN_GIPA
 }
 
@@ -248,6 +327,25 @@ vkr_allocator_dev_proc_table_init(VkDevice dev_handle,
    vk->FreeMemory = VN_GDPA(vkFreeMemory);
    vk->MapMemory = VN_GDPA(vkMapMemory);
     vk->UnmapMemory = VN_GDPA(vkUnmapMemory);
+#ifdef _WIN32
+   vk->CreateBuffer = VN_GDPA(vkCreateBuffer);
+   vk->DestroyBuffer = VN_GDPA(vkDestroyBuffer);
+   vk->GetBufferMemoryRequirements = VN_GDPA(vkGetBufferMemoryRequirements);
+   vk->BindBufferMemory = VN_GDPA(vkBindBufferMemory);
+   vk->CreateCommandPool = VN_GDPA(vkCreateCommandPool);
+   vk->DestroyCommandPool = VN_GDPA(vkDestroyCommandPool);
+   vk->AllocateCommandBuffers = VN_GDPA(vkAllocateCommandBuffers);
+   vk->ResetCommandBuffer = VN_GDPA(vkResetCommandBuffer);
+   vk->BeginCommandBuffer = VN_GDPA(vkBeginCommandBuffer);
+   vk->EndCommandBuffer = VN_GDPA(vkEndCommandBuffer);
+   vk->CmdCopyBuffer = VN_GDPA(vkCmdCopyBuffer);
+   vk->GetDeviceQueue = VN_GDPA(vkGetDeviceQueue);
+   vk->QueueSubmit = VN_GDPA(vkQueueSubmit);
+   vk->CreateFence = VN_GDPA(vkCreateFence);
+   vk->DestroyFence = VN_GDPA(vkDestroyFence);
+   vk->WaitForFences = VN_GDPA(vkWaitForFences);
+   vk->ResetFences = VN_GDPA(vkResetFences);
+#endif
 #undef VN_GDPA
 }
 
@@ -313,6 +411,10 @@ vkr_allocator_init(void)
       vk->GetPhysicalDeviceProperties2(physical_dev_handle, &props2);
 
       memcpy(vkr_allocator.device_uuids[i], id_props.deviceUUID, VK_UUID_SIZE);
+#ifdef _WIN32
+      vk->GetPhysicalDeviceMemoryProperties(physical_dev_handle,
+                                            &vkr_allocator.mem_props[i]);
+#endif
 
       float priority = 1.0;
       VkDeviceQueueCreateInfo queue_info = {
@@ -363,6 +465,145 @@ fail:
    return -1;
 }
 
+#ifdef _WIN32
+static uint32_t
+vkr_allocator_find_dev_idx(VkDevice dev)
+{
+   for (uint32_t i = 0; i < vkr_allocator.device_count; i++) {
+      if (vkr_allocator.devices[i] == dev)
+         return i;
+   }
+   return 0;
+}
+
+static int
+vkr_allocator_shadow_readback(struct vkr_opaque_fd_mem_info *m)
+{
+   struct vkr_dev_proc_table *vk = m->vk;
+
+   /* the copy never changes: record once, resubmit every frame */
+   if (!m->recorded) {
+      VkCommandBufferBeginInfo begin = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      if (vk->BeginCommandBuffer(m->cmd, &begin) != VK_SUCCESS)
+         return -EINVAL;
+      VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = m->size };
+      vk->CmdCopyBuffer(m->cmd, m->src_buf, m->dst_buf, 1, &region);
+      if (vk->EndCommandBuffer(m->cmd) != VK_SUCCESS)
+         return -EINVAL;
+      m->recorded = true;
+   }
+
+   VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &m->cmd,
+   };
+   vk->ResetFences(m->device, 1, &m->fence);
+   VkResult r = vk->QueueSubmit(m->queue, 1, &submit, m->fence);
+   if (r == VK_SUCCESS)
+      r = vk->WaitForFences(m->device, 1, &m->fence, VK_TRUE, 1000000000ull);
+   if (r != VK_SUCCESS) {
+      if (winq_dbg_enabled())
+         fprintf(stderr, "[blobdbg] allocator: readback res %u failed %d\n", m->res_id, r);
+      return -EINVAL;
+   }
+   return 0;
+}
+
+static int
+vkr_allocator_shadow_setup(struct vkr_opaque_fd_mem_info *m, void **ptr)
+{
+   struct vkr_dev_proc_table *vk = m->vk;
+   const uint32_t idx = vkr_allocator_find_dev_idx(m->device);
+   const VkPhysicalDeviceMemoryProperties *mp = &vkr_allocator.mem_props[idx];
+   VkResult r;
+
+   VkBufferCreateInfo src_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &(VkExternalMemoryBufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+      },
+      .size = m->size,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   r = vk->CreateBuffer(m->device, &src_info, NULL, &m->src_buf);
+   if (r == VK_SUCCESS)
+      r = vk->BindBufferMemory(m->device, m->src_buf, m->device_memory, 0);
+   if (r != VK_SUCCESS) {
+      if (winq_dbg_enabled())
+         fprintf(stderr, "[blobdbg] allocator: shadow src buffer res %u failed %d\n",
+              m->res_id, r);
+      return -EINVAL;
+   }
+
+   VkBufferCreateInfo dst_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = m->size,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   if (vk->CreateBuffer(m->device, &dst_info, NULL, &m->dst_buf) != VK_SUCCESS)
+      return -EINVAL;
+
+   VkMemoryRequirements req;
+   vk->GetBufferMemoryRequirements(m->device, m->dst_buf, &req);
+   const VkMemoryPropertyFlags want =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t type = UINT32_MAX;
+   for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      if (!(req.memoryTypeBits & (1u << i)) ||
+          (mp->memoryTypes[i].propertyFlags & want) != want)
+         continue;
+      if (type == UINT32_MAX ||
+          (mp->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+         type = i;
+   }
+   if (type == UINT32_MAX)
+      return -EINVAL;
+
+   VkMemoryAllocateInfo ai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   if (vk->AllocateMemory(m->device, &ai, NULL, &m->dst_mem) != VK_SUCCESS ||
+       vk->BindBufferMemory(m->device, m->dst_buf, m->dst_mem, 0) != VK_SUCCESS)
+      return -EINVAL;
+
+   VkCommandPoolCreateInfo pi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   if (vk->CreateCommandPool(m->device, &pi, NULL, &m->pool) != VK_SUCCESS)
+      return -EINVAL;
+   VkCommandBufferAllocateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = m->pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   if (vk->AllocateCommandBuffers(m->device, &ci, &m->cmd) != VK_SUCCESS)
+      return -EINVAL;
+   VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   if (vk->CreateFence(m->device, &fi, NULL, &m->fence) != VK_SUCCESS)
+      return -EINVAL;
+   vk->GetDeviceQueue(m->device, 0, 0, &m->queue);
+
+   if (vk->MapMemory(m->device, m->dst_mem, 0, m->size, 0, ptr) != VK_SUCCESS)
+      return -EINVAL;
+
+   if (winq_dbg_enabled())
+      fprintf(stderr, "[blobdbg] allocator: shadow copy ready res %u size %llu\n",
+           m->res_id, (unsigned long long)m->size);
+   return vkr_allocator_shadow_readback(m);
+}
+#endif
+
 int
 vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out_size)
 {
@@ -379,6 +620,17 @@ vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out
       return -EINVAL;
 
    void *ptr;
+#ifdef _WIN32
+   if (mem_info->shadow) {
+      if (vkr_allocator_shadow_setup(mem_info, &ptr)) {
+         vkr_allocator_free_memory(mem_info);
+         return -EINVAL;
+      }
+      *map = ptr;
+      *out_size = mem_info->size;
+      return 0;
+   }
+#endif
    if (mem_info->vk->MapMemory(mem_info->device, mem_info->device_memory, 0,
                                mem_info->size, 0, &ptr) != VK_SUCCESS) {
       vkr_allocator_free_memory(mem_info);
@@ -410,9 +662,32 @@ vkr_allocator_resource_unmap(struct virgl_resource *res)
    if (!mem_info)
       return -EINVAL;
 
+#ifdef _WIN32
+   if (mem_info->shadow)
+      mem_info->vk->UnmapMemory(mem_info->device, mem_info->dst_mem);
+   else
+#endif
    mem_info->vk->UnmapMemory(mem_info->device, mem_info->device_memory);
 
    vkr_allocator_free_memory(mem_info);
 
    return 0;
+}
+
+int
+vkr_allocator_resource_readback(struct virgl_resource *res)
+{
+#ifdef _WIN32
+   if (!vkr_allocator_initialized)
+      return -EINVAL;
+   struct vkr_opaque_fd_mem_info *mem_info = vkr_allocator_get_mem_info(res);
+   if (!mem_info)
+      return -EINVAL;
+   if (!mem_info->shadow)
+      return 0;
+   return vkr_allocator_shadow_readback(mem_info);
+#else
+   (void)res;
+   return 0;
+#endif
 }

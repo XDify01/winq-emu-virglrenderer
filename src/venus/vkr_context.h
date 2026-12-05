@@ -7,6 +7,8 @@
 #define VKR_CONTEXT_H
 
 #include "vkr_common.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 #include "vkr_library.h"
 
 #include "venus-protocol/vn_protocol_renderer_defines.h"
@@ -159,6 +161,7 @@ vkr_context_set_fatal(struct vkr_context *ctx)
 {
    ctx->cs_fatal_error = true;
 }
+#define vkr_context_set_fatal(x) (winq_dbg_enabled() ? (fprintf(stderr, "[blobdbg] FATAL vkr_context_set_fatal at %s:%d\n", __FILE__, __LINE__), fflush(stderr)) : 0, vkr_context_set_fatal(x))
 
 static inline bool
 vkr_context_get_fatal(struct vkr_context *ctx)

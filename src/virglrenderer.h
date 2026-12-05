@@ -424,6 +424,13 @@ VIRGL_EXPORT int virgl_renderer_resource_map(uint32_t res_handle, void **map, ui
 
 VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
 
+/*
+ * WINQ: refresh a CPU mapping of a device-local blob (Windows shadow copy).
+ * No-op for directly mapped resources.
+ */
+#define VIRGL_RENDERER_HAS_RESOURCE_READBACK 1
+VIRGL_EXPORT int virgl_renderer_resource_readback(uint32_t res_handle);
+
 #define VIRGL_RENDERER_MAP_CACHE_MASK      0x0f
 #define VIRGL_RENDERER_MAP_CACHE_NONE      0x00
 #define VIRGL_RENDERER_MAP_CACHE_CACHED    0x01

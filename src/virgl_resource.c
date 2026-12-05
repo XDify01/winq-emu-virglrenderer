@@ -157,6 +157,11 @@ virgl_resource_create_from_fd(uint32_t res_id,
 
    if (vulkan_info && fd_type == VIRGL_RESOURCE_FD_OPAQUE)
       res->vulkan_info = *vulkan_info;
+#ifdef _WIN32
+   /* Windows dma-buf shim: wrapped opaque Win32 handle */
+   if (vulkan_info && fd_type == VIRGL_RESOURCE_FD_DMABUF)
+      res->vulkan_info = *vulkan_info;
+#endif
 
    return res;
 }

@@ -4,6 +4,9 @@
  */
 
 #include "proxy_context.h"
+#include "winq_dbg.h"
+#include <stdio.h>
+#define BLOBDBG(...) do { if (!winq_dbg_enabled()) break; fprintf(stderr, "[blobdbg] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
 #include <fcntl.h>
 #ifdef _WIN32
@@ -371,7 +374,7 @@ proxy_context_get_blob(struct virgl_context *base,
        !proxy_socket_send_request(&ctx->socket, &blob_id, sizeof(blob_id)) ||
        !proxy_socket_send_request(&ctx->socket, &blob_size, sizeof(blob_size)) ||
        !proxy_socket_send_request(&ctx->socket, &blob_flags, sizeof(blob_flags))) {
-      proxy_log("failed to get blob %" PRIu64, blob_id);
+      BLOBDBG("client: send failed blob %" PRIu64, blob_id);
       return -1;
    }
 
@@ -380,11 +383,12 @@ proxy_context_get_blob(struct virgl_context *base,
    int reply_fd_count;
    if (!proxy_socket_receive_reply_with_fds(&ctx->socket, &reply, sizeof(reply),
                                             &reply_fd, 1, &reply_fd_count)) {
-      proxy_log("failed to get reply of blob %" PRIu64, blob_id);
+      BLOBDBG("client: no reply of blob %" PRIu64, blob_id);
       return -1;
    }
 
    if (!reply_fd_count) {
+      BLOBDBG("client: fd_count 0, type %d, blob %" PRIu64, reply.fd_type, blob_id);
       proxy_log("invalid reply for blob %" PRIu64, blob_id);
       return -1;
    }
@@ -415,6 +419,7 @@ proxy_context_get_blob(struct virgl_context *base,
       break;
    }
    if (!reply_fd_valid) {
+      BLOBDBG("client: bad fd type %d blob %" PRIu64, reply.fd_type, blob_id);
       proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
       os_close_fd(reply_fd);
       return -1;
@@ -424,7 +429,11 @@ proxy_context_get_blob(struct virgl_context *base,
    blob->u.fd = reply_fd;
    blob->map_info = reply.map_info;
 
+#ifdef _WIN32
+   if (reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE || reply.fd_type == VIRGL_RESOURCE_FD_DMABUF)
+#else
    if (reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE)
+#endif
       blob->vulkan_info = reply.vulkan_info;
 
    proxy_context_resource_add(ctx, res_id);
@@ -510,6 +519,35 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
    }
 
    /* the proxy ignores iovs since transfer_3d is not supported */
+#ifdef _WIN32
+   /* Send fields individually: the struct has 4 bytes of padding before
+    * size, which the Windows server worker does not read, so sending the
+    * whole struct desyncs the stream (missing fd, then bad INIT).
+    */
+   const struct render_context_op_header imp_hdr = {
+      .op = RENDER_CONTEXT_OP_IMPORT_RESOURCE,
+   };
+   const uint32_t imp_fd_type = (uint32_t)res_fd_type;
+   /* Fds are passed inline in-process, so the server would take ownership
+    * of our own fd. Give it a duplicate, like SCM_RIGHTS does on Linux.
+    */
+   int send_fd = res_fd >= 0 ? os_dupfd_cloexec(res_fd) : -1;
+   if (res_fd >= 0 && send_fd < 0) {
+      proxy_log("failed to dup fd for res %d", res_id);
+      if (close_res_fd)
+         os_close_fd(res_fd);
+      return;
+   }
+   if (!proxy_socket_send_request(&ctx->socket, &imp_hdr, sizeof(imp_hdr)) ||
+       !proxy_socket_send_request(&ctx->socket, &res_id, sizeof(res_id)) ||
+       !proxy_socket_send_request(&ctx->socket, &imp_fd_type, sizeof(imp_fd_type)) ||
+       !proxy_socket_send_request_with_fds(&ctx->socket, &res_size, sizeof(res_size),
+                                           &send_fd, 1)) {
+      proxy_log("failed to attach res %d", res_id);
+      if (send_fd >= 0)
+         os_close_fd(send_fd);
+   }
+#else
    const struct render_context_op_import_resource_request req = {
       .header.op = RENDER_CONTEXT_OP_IMPORT_RESOURCE,
       .res_id = res_id,
@@ -518,6 +556,7 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
    };
    if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
       proxy_log("failed to attach res %d", res_id);
+#endif
 
    if (res_fd >= 0 && close_res_fd)
       os_close_fd(res_fd);

@@ -4,6 +4,7 @@
  */
 
 #include "proxy_common.h"
+#include "winq_dbg.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,4 +19,12 @@ proxy_log(const char *fmt, ...)
    va_start(va, fmt);
    virgl_prefixed_logv("proxy", VIRGL_LOG_LEVEL_INFO, fmt, va);
    va_end(va);
+   if (winq_dbg_enabled()) {
+      va_start(va, fmt);
+      fputs("[blobdbg] proxy: ", stderr);
+      vfprintf(stderr, fmt, va);
+      fputc('\n', stderr);
+      fflush(stderr);
+      va_end(va);
+   }
 }

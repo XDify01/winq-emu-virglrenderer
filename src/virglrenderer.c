@@ -1283,6 +1283,11 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
          }
       }
 
+#ifdef _WIN32
+      /* Shim dma-buf = wrapped Vulkan opaque Win32 handle; mmap can't map it. */
+      if (export_fd_type == VIRGL_RESOURCE_FD_DMABUF && os_fd_is_handle_token(fd))
+         export_fd_type = VIRGL_RESOURCE_FD_OPAQUE;
+#endif
       switch (export_fd_type) {
       case VIRGL_RESOURCE_FD_DMABUF:
       case VIRGL_RESOURCE_FD_SHM:
@@ -1303,7 +1308,7 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
          break;
       }
 
-      if (export_fd_type != fd_type)
+      if (export_fd_type != fd_type && fd != res->fd)
          os_close_fd(fd);
    }
 
@@ -1314,6 +1319,19 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
    *out_map = map;
    *out_size = map_size;
    return ret;
+}
+
+int virgl_renderer_resource_readback(uint32_t res_handle)
+{
+   struct virgl_resource *res = virgl_resource_lookup(res_handle);
+   if (!res || !res->mapped || res->mapped_from_pipe_resource)
+      return -EINVAL;
+#ifdef _WIN32
+   if ((res->fd_type == VIRGL_RESOURCE_FD_DMABUF && os_fd_is_handle_token(res->fd)) ||
+       res->fd_type == VIRGL_RESOURCE_FD_OPAQUE)
+      return vkr_allocator_resource_readback(res);
+#endif
+   return 0;
 }
 
 int virgl_renderer_resource_map_fixed(uint32_t res_handle, void *addr)
@@ -1382,6 +1400,13 @@ int virgl_renderer_resource_unmap(uint32_t res_handle)
       assert(res->pipe_resource);
       ret = vrend_renderer_resource_unmap(res->pipe_resource);
    } else {
+#ifdef _WIN32
+      if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF && os_fd_is_handle_token(res->fd)) {
+         ret = vkr_allocator_resource_unmap(res);
+         res->mapped = NULL;
+         return ret;
+      }
+#endif
       switch (res->fd_type) {
       case VIRGL_RESOURCE_FD_DMABUF:
       case VIRGL_RESOURCE_FD_SHM:

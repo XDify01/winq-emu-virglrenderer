@@ -4,6 +4,9 @@
  */
 
 #include "vkr_context.h"
+#include "winq_dbg.h"
+#include <stdio.h>
+#define BLOBDBG(...) do { if (!winq_dbg_enabled()) break; fprintf(stderr, "[blobdbg] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
 #ifdef _WIN32
 #include <windows.h>
@@ -290,17 +293,21 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
    assert(!vkr_context_get_resource(ctx, res_id));
 
    int fd = os_create_anonymous_file(blob_size, "vkr-shmem");
-   if (fd < 0)
+   if (fd < 0) {
+      BLOBDBG("shm: os_create_anonymous_file(%" PRIu64 ") failed", blob_size);
       return false;
+   }
 
    void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
    if (mmap_ptr == MAP_FAILED) {
+      BLOBDBG("shm: mmap fd %d size %" PRIu64 " failed", fd, blob_size);
       os_close_fd(fd);
       return false;
    }
 
    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
                                              VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+      BLOBDBG("shm: import_resource_internal res %u failed", res_id);
       munmap(mmap_ptr, blob_size);
       os_close_fd(fd);
       return false;
@@ -330,11 +337,14 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
    struct vkr_device_memory *mem = likely(mem_entry) ? mem_entry->data : NULL;
    mtx_unlock(&ctx->object_mutex);
    if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY) {
+      BLOBDBG("devmem: blob_id %" PRIu64 " not found (mem %p)", blob_id, (void *)mem);
       return false;
    }
 
    struct virgl_context_blob blob;
    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob)) {
+      BLOBDBG("devmem: export_blob id %" PRIu64 " size %" PRIu64 " flags 0x%x failed",
+              blob_id, blob_size, blob_flags);
       return false;
    }
 
@@ -372,10 +382,15 @@ vkr_context_create_resource(struct vkr_context *ctx,
                             uint32_t blob_flags,
                             struct virgl_context_blob *out_blob)
 {
+   BLOBDBG("create_resource ctx %u res %u blob_id %" PRIu64 " size %" PRIu64 " flags 0x%x",
+           ctx->ctx_id, res_id, blob_id, blob_size, blob_flags);
    /* blob_id == 0 does not refer to an existing VkDeviceMemory, but implies a shm
     * allocation. It is logically contiguous and it can be exported.
     */
-   if (!blob_id && blob_flags == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE)
+   /* Windows guests (Venera) also pass SHAREABLE/CROSS_DEVICE with blob_id 0;
+    * there is no device memory to look up, so serve them from shm too.
+    */
+   if (!blob_id && (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE))
       return vkr_context_create_resource_from_shm(ctx, res_id, blob_size, out_blob);
 
    return vkr_context_create_resource_from_device_memory(ctx, res_id, blob_id, blob_size,

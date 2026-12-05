@@ -1310,6 +1310,19 @@ vkr_dispatch_vkGetPhysicalDeviceFragmentShadingRatesKHR(
    vn_replace_vkGetPhysicalDeviceFragmentShadingRatesKHR_args_handle(args);
    args->ret = vk->GetPhysicalDeviceFragmentShadingRatesKHR(
       args->physicalDevice, args->pFragmentShadingRateCount, args->pFragmentShadingRates);
+
+   /* Some drivers (seen on NVIDIA) overwrite the whole output struct,
+    * including sType and pNext, which trips the reply encoder's sType assert
+    * (Venera issue #8). The decoder already validated sType and forced pNext
+    * to NULL, so restore both on every entry the driver returned.
+    */
+   if (args->pFragmentShadingRates && args->pFragmentShadingRateCount) {
+      for (uint32_t i = 0; i < *args->pFragmentShadingRateCount; i++) {
+         args->pFragmentShadingRates[i].sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+         args->pFragmentShadingRates[i].pNext = NULL;
+      }
+   }
 }
 
 static void

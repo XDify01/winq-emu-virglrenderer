@@ -40,6 +40,8 @@ int
 vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out_size);
 int
 vkr_allocator_resource_unmap(struct virgl_resource *res);
+int
+vkr_allocator_resource_readback(struct virgl_resource *res);
 
 #else /* ENABLE_VENUS */
 
@@ -68,6 +70,12 @@ static inline int
 vkr_allocator_resource_unmap(UNUSED struct virgl_resource *res)
 {
    return -1;
+}
+
+static inline int
+vkr_allocator_resource_readback(UNUSED struct virgl_resource *res)
+{
+   return 0;
 }
 
 #endif /* ENABLE_VENUS */

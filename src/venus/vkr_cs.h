@@ -7,6 +7,8 @@
 #define VKR_CS_H
 
 #include "vkr_common.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
  * the guest driver encodes an uninitialized value).  In practice, the largest
@@ -102,6 +104,7 @@ vkr_cs_encoder_set_fatal(const struct vkr_cs_encoder *enc)
 {
    *enc->fatal_error = true;
 }
+#define vkr_cs_encoder_set_fatal(x) (winq_dbg_enabled() ? (fprintf(stderr, "[blobdbg] FATAL vkr_cs_encoder_set_fatal at %s:%d\n", __FILE__, __LINE__), fflush(stderr)) : 0, vkr_cs_encoder_set_fatal(x))
 
 void
 vkr_cs_encoder_set_stream_locked(struct vkr_cs_encoder *enc,
@@ -211,6 +214,7 @@ vkr_cs_decoder_set_fatal(const struct vkr_cs_decoder *dec)
 {
    *((struct vkr_cs_decoder *)dec)->fatal_error = true;
 }
+#define vkr_cs_decoder_set_fatal(x) (winq_dbg_enabled() ? (fprintf(stderr, "[blobdbg] FATAL vkr_cs_decoder_set_fatal at %s:%d\n", __FILE__, __LINE__), fflush(stderr)) : 0, vkr_cs_decoder_set_fatal(x))
 
 static inline bool
 vkr_cs_decoder_get_fatal(const struct vkr_cs_decoder *dec)

@@ -4,6 +4,7 @@
  */
 
 #include "proxy_server.h"
+#include "winq_dbg.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,7 +17,11 @@
 #include <unistd.h>
 #endif
 
+#include <inttypes.h>
+
 #include "server/render_protocol.h"
+#include <stdio.h>
+#define BLOBDBG(...) do { if (!winq_dbg_enabled()) break; fprintf(stderr, "[blobdbg] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
 int
 proxy_server_connect(struct proxy_server *srv)
@@ -414,10 +419,21 @@ server_context_worker_thread(void *arg)
             &reply.fd_type, &res_fd, &reply.map_info,
             &reply.vulkan_info);
          mtx_unlock(&state->renderer_mutex);
+         BLOBDBG("server: create_resource ctx %u res %u ok %d fd %d type %d",
+                 w->ctx_id, res_id, ok, res_fd, (int)reply.fd_type);
 
          if (!ok || res_fd < 0) {
+            /* The client always reads an fd count after the reply (see
+             * proxy_socket_receive_reply_with_fds), so send a count of 0.
+             * Sending the bare reply left the client blocked in recv()
+             * forever while holding the BQL, freezing QEMU.
+             */
+            proxy_log("server worker: create_resource failed: ctx %u res %u "
+                      "blob_id %" PRIu64 " size %" PRIu64 " flags 0x%x",
+                      w->ctx_id, res_id, blob_id, blob_size, blob_flags);
             reply.fd_type = VIRGL_RESOURCE_FD_INVALID;
-            server_send_reply(w->socket_fd, &reply, sizeof(reply));
+            server_send_reply_with_fds(w->socket_fd, &reply, sizeof(reply),
+                                       NULL, 0);
          } else {
             server_send_reply_with_fds(w->socket_fd, &reply, sizeof(reply),
                                        &res_fd, 1);
@@ -426,17 +442,23 @@ server_context_worker_thread(void *arg)
       }
 
       case RENDER_CONTEXT_OP_IMPORT_RESOURCE: {
+         /* Read fields individually (no struct padding on the wire). */
          struct {
             uint32_t res_id;
-            enum virgl_resource_fd_type fd_type;
+            uint32_t fd_type;
             uint64_t size;
          } imp_body;
 
          int fds[1];
          int fd_count;
-         if (!server_recv_with_fds(w->socket_fd, &imp_body, sizeof(imp_body),
+         if (!server_recv_all(w->socket_fd, &imp_body.res_id, sizeof(imp_body.res_id)) ||
+             !server_recv_all(w->socket_fd, &imp_body.fd_type, sizeof(imp_body.fd_type)) ||
+             !server_recv_with_fds(w->socket_fd, &imp_body.size, sizeof(imp_body.size),
                                    fds, 1, &fd_count))
             goto done;
+         BLOBDBG("server: import_resource ctx %u res %u fd_type %u size %llu fd %d",
+                 w->ctx_id, imp_body.res_id, imp_body.fd_type,
+                 (unsigned long long)imp_body.size, fd_count ? fds[0] : -1);
 
          if (fd_count != 1) {
             proxy_log("server worker: import resource missing fd");
@@ -445,7 +467,7 @@ server_context_worker_thread(void *arg)
 
          mtx_lock(&state->renderer_mutex);
          vkr_renderer_import_resource(w->ctx_id, imp_body.res_id,
-                                      imp_body.fd_type, fds[0], imp_body.size);
+                                      (enum virgl_resource_fd_type)imp_body.fd_type, fds[0], imp_body.size);
          mtx_unlock(&state->renderer_mutex);
          break;
       }

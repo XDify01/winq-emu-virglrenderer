@@ -4,6 +4,8 @@
  */
 
 #include "vkr_device_memory.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 #include <math.h>
 #ifdef _WIN32
@@ -21,6 +23,100 @@ static inline int getpagesize(void) {
 #include "util/os_file.h"
 
 #include "vkr_device_memory_gen.h"
+
+#ifdef _WIN32
+/*
+ * Opaque Win32 imports must use the exporter's memoryTypeIndex and
+ * allocationSize. The guest imports "dma-buf" resources with whatever type
+ * it likes, so remember what each exported handle was allocated with and
+ * patch the import to match.
+ */
+struct vkr_win32_export_entry {
+   HANDLE ref; /* our own duplicate of the exported handle */
+   const struct vkr_device_memory *mem;
+   uint32_t memory_type_index;
+   uint64_t allocation_size;
+};
+
+#define VKR_WIN32_MAX_EXPORTS 1024
+static struct vkr_win32_export_entry vkr_win32_exports[VKR_WIN32_MAX_EXPORTS];
+static int vkr_win32_export_count;
+static SRWLOCK vkr_win32_export_lock = SRWLOCK_INIT;
+
+typedef BOOL(WINAPI *vkr_compare_object_handles_fn)(HANDLE, HANDLE);
+
+static bool
+vkr_win32_same_object(HANDLE a, HANDLE b)
+{
+   static vkr_compare_object_handles_fn compare;
+   static bool looked_up;
+   if (!looked_up) {
+      HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+      if (kb)
+         compare = (vkr_compare_object_handles_fn)GetProcAddress(kb, "CompareObjectHandles");
+      looked_up = true;
+   }
+   if (a == b)
+      return true;
+   return compare && compare(a, b);
+}
+
+static void
+vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
+{
+   HANDLE ref = NULL;
+   if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &ref, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS))
+      return;
+
+   AcquireSRWLockExclusive(&vkr_win32_export_lock);
+   if (vkr_win32_export_count < VKR_WIN32_MAX_EXPORTS) {
+      vkr_win32_exports[vkr_win32_export_count++] = (struct vkr_win32_export_entry){
+         .ref = ref,
+         .mem = mem,
+         .memory_type_index = mem->memory_type_index,
+         .allocation_size = mem->allocation_size,
+      };
+      ref = NULL;
+   }
+   ReleaseSRWLockExclusive(&vkr_win32_export_lock);
+
+   if (ref)
+      CloseHandle(ref);
+}
+
+static void
+vkr_win32_export_forget(const struct vkr_device_memory *mem)
+{
+   AcquireSRWLockExclusive(&vkr_win32_export_lock);
+   for (int i = 0; i < vkr_win32_export_count;) {
+      if (vkr_win32_exports[i].mem == mem) {
+         CloseHandle(vkr_win32_exports[i].ref);
+         vkr_win32_exports[i] = vkr_win32_exports[--vkr_win32_export_count];
+      } else {
+         i++;
+      }
+   }
+   ReleaseSRWLockExclusive(&vkr_win32_export_lock);
+}
+
+static bool
+vkr_win32_export_lookup(HANDLE handle, uint32_t *out_type, uint64_t *out_size)
+{
+   bool found = false;
+   AcquireSRWLockShared(&vkr_win32_export_lock);
+   for (int i = 0; i < vkr_win32_export_count; i++) {
+      if (vkr_win32_same_object(vkr_win32_exports[i].ref, handle)) {
+         *out_type = vkr_win32_exports[i].memory_type_index;
+         *out_size = vkr_win32_exports[i].allocation_size;
+         found = true;
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&vkr_win32_export_lock);
+   return found;
+}
+#endif /* _WIN32 */
 #include "vkr_physical_device.h"
 
 static bool
@@ -318,7 +414,18 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    struct vkr_physical_device *physical_dev = dev->physical_device;
 
    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
-   const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+   uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+   if (winq_dbg_enabled()) {
+      if (winq_dbg_enabled())
+         fprintf(stderr, "[blobdbg] alloc enter id %" PRIu64 " size %" PRIu64 " type %u pNext:",
+              (uint64_t)vkr_cs_handle_load_id((const void **)args->pMemory,
+                                              VK_OBJECT_TYPE_DEVICE_MEMORY),
+              (uint64_t)alloc_info->allocationSize, mem_type_index);
+      for (const VkBaseInStructure *s = alloc_info->pNext; s; s = s->pNext)
+         fprintf(stderr, " %d", (int)s->sType);
+      fputc('\n', stderr);
+      fflush(stderr);
+   }
    if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
       args->ret = VK_ERROR_UNKNOWN;
       return;
@@ -342,11 +449,43 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
                                               &local_import_win32_info,
 #endif
                                               &import_info)) {
+         if (winq_dbg_enabled())
+            fprintf(stderr, "[blobdbg] alloc: import resource info failed\n");
+         fflush(stderr);
          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          return;
       }
 
       prev_of_res_info->pNext = import_info;
+
+#ifdef _WIN32
+      /* Opaque Win32 import: memoryTypeIndex/allocationSize must match the
+       * exporter's allocation, not what the guest picked for its "dma-buf".
+       */
+      if (import_info == (const void *)&local_import_win32_info) {
+         uint32_t exp_type;
+         uint64_t exp_size;
+         if (vkr_win32_export_lookup(local_import_win32_info.handle, &exp_type,
+                                     &exp_size)) {
+            if (winq_dbg_enabled())
+               fprintf(stderr,
+                    "[blobdbg] alloc import: guest type %u size %" PRIu64
+                    " -> exporter type %u size %" PRIu64 "\n",
+                    mem_type_index, (uint64_t)alloc_info->allocationSize, exp_type,
+                    exp_size);
+            fflush(stderr);
+            if (exp_type < physical_dev->memory_properties.memoryTypeCount) {
+               mem_type_index = exp_type;
+               alloc_info->memoryTypeIndex = exp_type;
+               alloc_info->allocationSize = exp_size;
+            }
+         } else {
+            if (winq_dbg_enabled())
+               fprintf(stderr, "[blobdbg] alloc import: exporter not found for handle\n");
+            fflush(stderr);
+         }
+      }
+#endif
    }
 
    VkExportMemoryAllocateInfo *export_info =
@@ -384,16 +523,31 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
          !(export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
       const bool force_gbm_import = !!physical_dev->gbm_device;
       const bool force_udmabuf_import = physical_dev->udmabuf_dev_fd >= 0;
+      /* With the Windows dma-buf shim, a guest DMA_BUF export request (e.g. a
+       * Windows guest's scanout/shared surface) cannot go through the gbm or
+       * udmabuf import path, which does not exist on Windows. Allocate it as
+       * OPAQUE_WIN32 on the host and keep reporting DMA_BUF to the guest; the
+       * shim export path in vkr_device_memory_export_blob handles the rest.
+       */
+#ifdef _WIN32
+      const bool shim_dma_buf_export = physical_dev->dma_buf_shim_active &&
+                                       physical_dev->host_external_memory_win32 &&
+                                       physical_dev->is_opaque_fd_export_supported &&
+                                       !no_dma_buf_export;
+#else
+      const bool shim_dma_buf_export = false;
+#endif
       if (!(force_gbm_import || force_udmabuf_import) &&
-          (physical_dev->is_dma_buf_fd_export_supported ||
+          (physical_dev->is_dma_buf_fd_export_supported || shim_dma_buf_export ||
            (physical_dev->is_opaque_fd_export_supported && no_dma_buf_export))) {
          const VkExternalMemoryHandleTypeFlagBits guest_handle_type =
-            physical_dev->is_dma_buf_fd_export_supported
+            (physical_dev->is_dma_buf_fd_export_supported || shim_dma_buf_export)
                ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
                : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
          VkExternalMemoryHandleTypeFlagBits host_handle_type = guest_handle_type;
 #ifdef _WIN32
-         if (guest_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
+         if ((guest_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+              shim_dma_buf_export) &&
              physical_dev->host_external_memory_win32) {
             host_handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
          }
@@ -489,7 +643,24 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    }
 #endif
 
+   const vkr_object_id dbg_id =
+      vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY);
    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+   if (winq_dbg_enabled())
+      fprintf(stderr,
+           "[blobdbg] alloc mem id %" PRIu64 " ret %d size %" PRIu64 " type %u props 0x%x "
+           "export 0x%x guest_export 0x%x import %d shim %d dmabuf_exp %d opaque_exp %d\n",
+           (uint64_t)dbg_id, (int)args->ret, (uint64_t)alloc_info->allocationSize,
+           mem_type_index, property_flags, export_info ? export_info->handleTypes : 0,
+           guest_export_handle_types, res_info != NULL,
+#ifdef _WIN32
+           physical_dev->dma_buf_shim_active,
+#else
+           0,
+#endif
+           physical_dev->is_dma_buf_fd_export_supported,
+           physical_dev->is_opaque_fd_export_supported);
+   fflush(stderr);
    if (!mem) {
       if (local_import_info.fd >= 0)
          os_close_fd(local_import_info.fd);
@@ -568,6 +739,23 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
    }
 
    vn_replace_vkGetMemoryResourcePropertiesMESA_args_handle(args);
+#ifdef _WIN32
+   uint32_t exp_type;
+   uint64_t exp_size;
+   if ((res->fd_type == VIRGL_RESOURCE_FD_DMABUF ||
+        res->fd_type == VIRGL_RESOURCE_FD_OPAQUE) &&
+       vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd), &exp_type,
+                               &exp_size)) {
+      args->ret = VK_SUCCESS;
+      args->pMemoryResourceProperties->memoryTypeBits = 1u << exp_type;
+      VkMemoryResourceAllocationSizePropertiesMESA *size_props =
+         vkr_find_struct(args->pMemoryResourceProperties->pNext,
+                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
+      if (size_props)
+         size_props->allocationSize = exp_size;
+      return;
+   }
+#endif
    if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF) {
       static const VkExternalMemoryHandleTypeFlagBits handle_type =
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -633,6 +821,10 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
 void
 vkr_device_memory_release(struct vkr_device_memory *mem)
 {
+#ifdef _WIN32
+   if (mem->exported)
+      vkr_win32_export_forget(mem);
+#endif
    if (mem->gbm_bo)
       vkr_gbm_bo_destroy(mem->gbm_bo);
    if (mem->udmabuf_fd >= 0)
@@ -712,6 +904,22 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
       return false;
    }
 
+#ifdef _WIN32
+   /* Shim "dma-bufs" are opaque Win32 handles underneath. Give them the same
+    * vulkan_info as opaque exports so the host side (QEMU display, blob map)
+    * can import and map them through vkr_allocator.
+    */
+   if (fd_type == VIRGL_RESOURCE_FD_DMABUF &&
+       mem->device->physical_device->dma_buf_shim_active) {
+      const VkPhysicalDeviceIDProperties *id_props =
+         &mem->device->physical_device->id_properties;
+      memcpy(vulkan_info.device_uuid, id_props->deviceUUID, VK_UUID_SIZE);
+      memcpy(vulkan_info.driver_uuid, id_props->driverUUID, VK_UUID_SIZE);
+      vulkan_info.allocation_size = mem->allocation_size;
+      vulkan_info.memory_type_index = mem->memory_type_index;
+   }
+#endif
+
    int fd;
    if (mem->udmabuf_fd >= 0) {
       fd = os_dupfd_cloexec(mem->udmabuf_fd);
@@ -752,6 +960,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
             vkr_log("mem win32 handle export failed (vk ret %d)", ret);
             return false;
          }
+         vkr_win32_export_record(mem, handle);
          fd = os_wrap_win32_handle(handle);
          if (fd < 0) {
             CloseHandle(handle);
