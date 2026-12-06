@@ -24,6 +24,7 @@ static inline int getpagesize(void) {
 
 #include "vkr_device_memory_gen.h"
 #include "vkr_physical_device.h"
+#include "vkr_queue.h"
 #include "vkr_allocator.h"
 
 #ifdef _WIN32
@@ -247,6 +248,47 @@ vkr_win32_mirror_push_if_changed(struct vkr_win32_mirror *m)
    vkr_win32_mirror_log(m, "push");
 }
 
+/* WINQ_MIRROR_WAIT (default on): before a mirror is compared or copied,
+ * wait for the importer's GPU work to finish. Without it a sync can run while
+ * the importer is still rendering into the mirror: the frame is pulled over
+ * (stale exporter contents land on top of it and the change is never seen)
+ * or pushed half done, which shows as flicker when an app on one GPU
+ * presents through a swapchain owned by the other. */
+static bool
+vkr_win32_mirror_wait_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_MIRROR_WAIT");
+      on = !e || !*e || *e != '0';
+   }
+   return on;
+}
+
+/* caller holds vkr_win32_mirror_lock; waits once per device per sync */
+static void
+vkr_win32_mirror_wait_importer(struct vkr_device *importer,
+                               struct vkr_device **waited,
+                               uint32_t *waited_count,
+                               uint32_t waited_max)
+{
+   if (!vkr_win32_mirror_wait_enabled())
+      return;
+   for (uint32_t i = 0; i < *waited_count; i++) {
+      if (waited[i] == importer)
+         return;
+   }
+   if (*waited_count < waited_max)
+      waited[(*waited_count)++] = importer;
+
+   struct vn_device_proc_table *vk = &importer->proc_table;
+   list_for_each_entry (struct vkr_queue, q, &importer->queues, base.track_head) {
+      mtx_lock(&q->vk_mutex);
+      vk->QueueWaitIdle(q->base.handle.queue);
+      mtx_unlock(&q->vk_mutex);
+   }
+}
+
 void
 vkr_device_memory_win32_sync_mirrors(struct vkr_device *dev)
 {
@@ -254,9 +296,14 @@ vkr_device_memory_win32_sync_mirrors(struct vkr_device *dev)
       return;
 
    const uint8_t *uuid = dev->physical_device->id_properties.deviceUUID;
+   struct vkr_device *waited[8];
+   uint32_t waited_count = 0;
    AcquireSRWLockExclusive(&vkr_win32_mirror_lock);
    list_for_each_entry (struct vkr_win32_mirror, m, &vkr_win32_mirrors, head) {
-      if (m->importer == dev) {
+      const bool mine = m->importer == dev;
+      if (mine || !memcmp(m->exporter_uuid, uuid, VK_UUID_SIZE))
+         vkr_win32_mirror_wait_importer(m->importer, waited, &waited_count, 8);
+      if (mine) {
          if (memcmp(m->dst, m->snap, m->size)) {
             vkr_win32_mirror_push_if_changed(m);
          } else if (m->quiet) {
