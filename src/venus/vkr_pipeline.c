@@ -93,22 +93,29 @@ winq_chain(char *buf, size_t n, const void *next)
 }
 
 static bool
-winq_dyn_pipe_dump(const struct vn_command_vkCreateGraphicsPipelines *args)
+winq_dyn_pipe_dump(const struct vkr_context *ctx,
+                   const struct vn_command_vkCreateGraphicsPipelines *args)
 {
    static int pipes;
    bool dumped = false;
-   if (!winq_dbg_enabled() || !args->pCreateInfos || pipes >= 16)
+   if (!winq_dbg_enabled() || !args->pCreateInfos || pipes >= 32)
       return false;
-   for (uint32_t i = 0; i < args->createInfoCount && pipes < 16; i++) {
+   for (uint32_t i = 0; i < args->createInfoCount && pipes < 32; i++) {
       const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
-      if (info->renderPass != VK_NULL_HANDLE)
+      /* skip graphics-pipeline-library parts (DXVK etc.); only whole
+       * dynamic-rendering pipelines are of interest */
+      if (info->renderPass != VK_NULL_HANDLE ||
+          vkr_find_struct(info->pNext,
+                          VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) ||
+          (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR))
          continue;
       pipes++;
       dumped = true;
       char c[256];
       winq_chain(c, sizeof(c), info->pNext);
       fprintf(stderr,
-              "[dyndbg] pipeline %u/%u flags 0x%x stages %u layout %p base %p/%d %s\n", i,
+              "[dyndbg] ctx %u pipeline %u/%u flags 0x%x stages %u layout %p base %p/%d %s\n",
+              ctx->ctx_id, i,
               args->createInfoCount, info->flags, info->stageCount, (void *)info->layout,
               (void *)info->basePipelineHandle, info->basePipelineIndex, c);
       const VkPipelineRenderingCreateInfo *r =
@@ -291,7 +298,7 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
    struct object_array arr;
 
    winq_pipe_edit(args);
-   const bool dyn_dumped = winq_dyn_pipe_dump(args);
+   const bool dyn_dumped = winq_dyn_pipe_dump(ctx, args);
    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS) {
       if (dyn_dumped) {
          fprintf(stderr, "[dyndbg]   create failed (%d)\n", (int)args->ret);
