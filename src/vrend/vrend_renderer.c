@@ -53,6 +53,11 @@
 #include "vrend_blitter.h"
 #include "vrend_debug.h"
 #include "winq_dbg.h"
+
+#ifdef _WIN32
+uint64_t vrend_winq_batch_seq;
+static void winq_imported_before_use(struct vrend_resource *res);
+#endif
 #include "vrend_winsys.h"
 #include "vrend_blitter.h"
 
@@ -5273,6 +5278,15 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
    uint32_t dirty = shader_view->dirty_mask;
    uint32_t mask = sprog->samplers_used_mask[shader_type];
 
+#ifdef _WIN32
+   for (uint32_t m = mask; m;) {
+      int i = u_bit_scan(&m);
+      struct vrend_sampler_view *v = shader_view->views[i];
+      if (v && v->texture)
+         winq_imported_before_use(v->texture);
+   }
+#endif
+
    while (mask) {
       int i = u_bit_scan(&mask);
       struct vrend_sampler_view *tview = shader_view->views[i];
@@ -8959,6 +8973,12 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
    if (has_bit(res->storage_bits, VREND_STORAGE_GL_MEMOBJ)) {
       glDeleteMemoryObjectsEXT(1, &res->memobj);
    }
+#ifdef _WIN32
+   if (res->winq_src_buf)
+      glDeleteBuffers(1, &res->winq_src_buf);
+   if (res->winq_src_memobj)
+      glDeleteMemoryObjectsEXT(1, &res->winq_src_memobj);
+#endif
 
 #ifdef ENABLE_GBM
    if (res->egl_image) {
@@ -10064,6 +10084,9 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
    case VIRGL_TRANSFER_TO_HOST:
       return vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
    case VIRGL_TRANSFER_FROM_HOST:
+#ifdef _WIN32
+      winq_imported_before_use(res);
+#endif
       return vrend_renderer_transfer_send_iov(ctx, res, iov, num_iovs, info);
 
    default:
@@ -10725,6 +10748,10 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
       return;
    }
 
+#ifdef _WIN32
+   winq_imported_before_use(src_res);
+#endif
+
    if (!resource_dest_contains_box(src_res, dst_res, dst_level,
                                    dstx, dsty, dstz, src_box)) {
       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
@@ -11253,6 +11280,10 @@ void vrend_renderer_blit(struct vrend_context *ctx,
 
    if (ctx->in_error)
       return;
+
+#ifdef _WIN32
+   winq_imported_before_use(src_res);
+#endif
 
    if (unlikely(info->src.format >= VIRGL_FORMAT_MAX ||
                 tex_conv_table[info->src.format].format == VIRGL_FORMAT_NONE)) {
@@ -13522,6 +13553,199 @@ static bool winq_memobj_view_import(struct vrend_resource *gr,
    return true;
 }
 
+/* Plain GL texture of the resource's size and format. */
+static void winq_plain_texture(struct vrend_resource *gr, GLenum internalformat,
+                               GLsizei width, GLsizei height)
+{
+   glGenTextures(1, &gr->gl_id);
+   glBindTexture(gr->target, gr->gl_id);
+   if (has_feature(feat_texture_storage))
+      glTexStorage2D(gr->target, 1, internalformat, width, height);
+   else
+      glTexImage2D(gr->target, 0, internalformat, width, height, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glBindTexture(gr->target, 0);
+}
+
+static bool winq_probe_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_IMPORT_PROBE");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
+/* WINQ_IMPORT_PROBE=1: read back what GL sees in an imported texture, to
+ * tell "the memory is empty" from "the content is there but not shown".
+ * First 3 uses of each resource, then every 300th. */
+static void winq_probe(struct vrend_resource *gr, const char *what)
+{
+   if (!winq_probe_enabled() || gr->winq_probe_seq == vrend_winq_batch_seq)
+      return;
+   gr->winq_probe_seq = vrend_winq_batch_seq;
+   uint32_t n = gr->winq_probe_count++;
+   if (n >= 3 && n % 300)
+      return;
+
+   const uint32_t w = gr->base.width0, h = gr->base.height0;
+   const uint32_t bpp = util_format_get_blocksize(gr->base.format);
+   const size_t size = (size_t)w * h * bpp;
+   uint8_t *px = malloc(size);
+   if (!px)
+      return;
+
+   GLint pack_buf, row_len, align;
+   glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buf);
+   glGetIntegerv(GL_PACK_ROW_LENGTH, &row_len);
+   glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+   glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+   glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   winq_gl_drain_errors();
+   glGetTextureImage(gr->gl_id, 0, tex_conv_table[gr->base.format].glformat,
+                     tex_conv_table[gr->base.format].gltype, (GLsizei)size, px);
+   GLenum err = winq_gl_drain_errors();
+   glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buf);
+   glPixelStorei(GL_PACK_ROW_LENGTH, row_len);
+   glPixelStorei(GL_PACK_ALIGNMENT, align);
+
+   uint32_t nonzero = 0, hash = 2166136261u, words = (uint32_t)(size / 4);
+   const uint32_t centre = (h / 2) * w + w / 2;
+   const uint32_t *wp = (const uint32_t *)px;
+   for (uint32_t i = 0; i < words; i++) {
+      if (wp[i])
+         nonzero++;
+      hash = (hash ^ wp[i]) * 16777619u;
+   }
+   fprintf(stderr, "[importdbg] probe %s res %u use %u: gl error 0x%x, nonzero %u of %u, "
+           "first 0x%08x, centre 0x%08x, hash 0x%08x\n", what, gr->winq_res_id, n, err, nonzero,
+           words, words ? wp[0] : 0, centre < words ? wp[centre] : 0, hash);
+   free(px);
+}
+
+/* Copy the shared memory into the texture, once per guest submission. */
+static void winq_src_refresh(struct vrend_resource *gr)
+{
+   if (gr->winq_src_seq == vrend_winq_batch_seq)
+      return;
+   gr->winq_src_seq = vrend_winq_batch_seq;
+
+   const uint32_t bpp = util_format_get_blocksize(gr->base.format);
+   GLint unpack_buf, row_len, align, skip_rows, skip_px;
+   glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buf);
+   glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+   glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+   glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+   glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_px);
+
+   winq_gl_drain_errors();
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, gr->winq_src_buf);
+   glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(gr->winq_src_stride / bpp));
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+   glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+   glTextureSubImage2D(gr->gl_id, 0, 0, 0, gr->base.width0, gr->base.height0,
+                       tex_conv_table[gr->base.format].glformat,
+                       tex_conv_table[gr->base.format].gltype,
+                       (const void *)(uintptr_t)gr->winq_src_offset);
+   GLenum err = winq_gl_drain_errors();
+
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buf);
+   glPixelStorei(GL_UNPACK_ROW_LENGTH, row_len);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+   glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
+   glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_px);
+
+   if (err != GL_NO_ERROR && !gr->winq_src_err_logged) {
+      gr->winq_src_err_logged = true;
+      virgl_error("%s: copy from shared buffer into res %u failed: gl error 0x%x\n",
+                  __func__, gr->winq_res_id, err);
+   }
+   winq_probe(gr, "copy");
+}
+
+static void winq_imported_before_use(struct vrend_resource *res)
+{
+   if (res->winq_src_buf)
+      winq_src_refresh(res);
+   else if (has_bit(res->storage_bits, VREND_STORAGE_GL_MEMOBJ))
+      winq_probe(res, "direct");
+}
+
+/* The host GL won't use the shared memory as texture storage (NVIDIA
+ * refuses LINEAR memory-object textures). Import the same memory as a GL
+ * buffer and copy it into an ordinary texture before each use. The guest
+ * gave us the row pitch, so LINEAR layout is all we need. */
+static bool winq_memobj_buffer_import(struct vrend_resource *gr, HANDLE handle,
+                                      uint64_t size, uint32_t stride, uint32_t offset,
+                                      GLenum internalformat, GLsizei width, GLsizei height)
+{
+   const uint32_t bpp = util_format_get_blocksize(gr->base.format);
+   const uint32_t row = (uint32_t)width * bpp;
+   GLuint memobj = gr->memobj, buf = 0;
+   GLenum err;
+
+   if (!stride)
+      stride = row;
+   if (!bpp || stride < row || stride % bpp ||
+       (uint64_t)offset + (uint64_t)stride * (height - 1) + row > size) {
+      if (winq_import_dbg())
+         fprintf(stderr, "[importdbg] buffer import res %u: bad layout stride %u offset %u "
+                 "size %llu\n", gr->winq_res_id, stride, offset, (unsigned long long)size);
+      return false;
+   }
+
+   winq_gl_drain_errors();
+   glCreateBuffers(1, &buf);
+   glNamedBufferStorageMemEXT(buf, (GLsizeiptr)size, memobj, 0);
+   err = winq_gl_drain_errors();
+   if (winq_import_dbg())
+      fprintf(stderr, "[importdbg] buffer import res %u (dedicated): gl error 0x%x\n",
+              gr->winq_res_id, err);
+
+   if (err != GL_NO_ERROR) {
+      /* try again as a non-dedicated memory object */
+      GLuint m2 = 0;
+      GLint dedicated = GL_FALSE;
+      glDeleteBuffers(1, &buf);
+      glCreateMemoryObjectsEXT(1, &m2);
+      glMemoryObjectParameterivEXT(m2, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+      glImportMemoryWin32HandleEXT(m2, size, GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, handle);
+      glCreateBuffers(1, &buf);
+      glNamedBufferStorageMemEXT(buf, (GLsizeiptr)size, m2, 0);
+      err = winq_gl_drain_errors();
+      if (winq_import_dbg())
+         fprintf(stderr, "[importdbg] buffer import res %u (not dedicated): gl error 0x%x\n",
+                 gr->winq_res_id, err);
+      if (err != GL_NO_ERROR) {
+         glDeleteBuffers(1, &buf);
+         glDeleteMemoryObjectsEXT(1, &m2);
+         return false;
+      }
+      glDeleteMemoryObjectsEXT(1, &gr->memobj);
+      memobj = m2;
+   }
+
+   glDeleteTextures(1, &gr->gl_id);
+   winq_plain_texture(gr, internalformat, width, height);
+   winq_gl_drain_errors();
+
+   gr->memobj = 0;
+   gr->storage_bits &= ~VREND_STORAGE_GL_MEMOBJ;
+   gr->is_imported = false; /* plain texture now: no import swizzle tricks */
+   gr->winq_src_memobj = memobj;
+   gr->winq_src_buf = buf;
+   gr->winq_src_stride = stride;
+   gr->winq_src_offset = offset;
+   gr->winq_src_seq = vrend_winq_batch_seq - 1;
+   if (winq_import_dbg())
+      fprintf(stderr, "[importdbg] res %u: using buffer copy, stride %u offset %u\n",
+              gr->winq_res_id, stride, offset);
+   return true;
+}
+
 /* Last resort: drop the import and give the guest an ordinary texture of
  * the same size and format, so its context keeps working. The guest then
  * sees black (or old) content for this buffer instead of a hang. */
@@ -13535,14 +13759,7 @@ static void winq_memobj_import_dummy(struct vrend_resource *gr,
    gr->storage_bits &= ~VREND_STORAGE_GL_MEMOBJ;
    gr->is_imported = false;
 
-   glGenTextures(1, &gr->gl_id);
-   glBindTexture(gr->target, gr->gl_id);
-   if (has_feature(feat_texture_storage))
-      glTexStorage2D(gr->target, 1, internalformat, width, height);
-   else
-      glTexImage2D(gr->target, 0, internalformat, width, height, 0,
-                   GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-   glBindTexture(gr->target, 0);
+   winq_plain_texture(gr, internalformat, width, height);
    winq_gl_drain_errors();
 }
 #endif /* _WIN32 */
@@ -13715,6 +13932,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
          }
 
          /* errors from here on are ours, not the guest's */
+         gr->winq_res_id = res_id;
          winq_gl_drain_errors();
          winq_log_gl_device();
          glCreateMemoryObjectsEXT(1, &mem_object);
@@ -13774,7 +13992,10 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
                winq_gl_drain_errors();
             }
             if (err != GL_NO_ERROR &&
-                !winq_memobj_view_import(gr, internalformat, width, height)) {
+                !winq_memobj_view_import(gr, internalformat, width, height) &&
+                !winq_memobj_buffer_import(gr, dup_handle, res->map_size,
+                                           args->plane_strides[0], args->plane_offsets[0],
+                                           internalformat, width, height)) {
                static bool warned;
                if (!warned || winq_import_dbg())
                   virgl_error("%s: host GL can't use the shared buffer for res %u "

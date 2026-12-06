@@ -106,6 +106,13 @@ struct vrend_resource {
    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
 #ifdef WIN32
    ID3D11Texture2D *d3d_tex2d;
+   /* WINQ: shared memory the host GL can't use as a texture is imported as
+    * a GL buffer instead and copied into gl_id before each use. */
+   GLuint winq_src_buf, winq_src_memobj;
+   uint32_t winq_src_stride, winq_src_offset;
+   uint64_t winq_src_seq, winq_probe_seq;
+   uint32_t winq_probe_count, winq_res_id;
+   bool winq_src_err_logged;
 #endif
 
    uint64_t size;
@@ -274,6 +281,11 @@ struct vrend_renderer_resource_create_args {
 };
 
 /* set the type info of an untyped blob resource */
+#ifdef WIN32
+/* WINQ: bumped once per guest command submission */
+extern uint64_t vrend_winq_batch_seq;
+#endif
+
 struct vrend_renderer_resource_set_type_args {
    uint32_t format;
    uint32_t bind;

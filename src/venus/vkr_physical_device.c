@@ -5,6 +5,8 @@
 
 #include "vkr_physical_device.h"
 
+#include <stdio.h>
+
 #include "venus-protocol/vn_protocol_renderer_device.h"
 
 #include "vkr_context.h"
@@ -176,6 +178,14 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
       .pNext = &physical_dev->id_properties
    };
    vk->GetPhysicalDeviceProperties2(handle, &props2);
+
+   if (winq_dbg_enabled()) {
+      const uint8_t *l = physical_dev->id_properties.deviceLUID;
+      fprintf(stderr, "[importdbg] venus: device \"%s\" luid "
+              "%02x%02x%02x%02x%02x%02x%02x%02x (valid %d)\n",
+              physical_dev->properties.deviceName, l[0], l[1], l[2], l[3], l[4], l[5],
+              l[6], l[7], (int)physical_dev->id_properties.deviceLUIDValid);
+   }
 }
 
 static void
