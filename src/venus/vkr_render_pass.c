@@ -7,12 +7,50 @@
 
 #include "vkr_render_pass_gen.h"
 #include "vkr_context.h"
+#include "winq_dbg.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* WINQ_RP_NODEPTH=1: drop the depth attachment from every subpass of a
+ * classic render pass (vkcube's), to test whether NVIDIA faults drawing to a
+ * LINEAR colour attachment while a tiled depth buffer is bound. */
+static void
+winq_rp_edit(VkRenderPassCreateInfo *info)
+{
+   static int nodepth = -1;
+   if (nodepth < 0) {
+      const char *e = getenv("WINQ_RP_NODEPTH");
+      nodepth = e && *e && *e != '0';
+   }
+   if (winq_dbg_enabled()) {
+      for (uint32_t i = 0; i < info->attachmentCount; i++) {
+         const VkAttachmentDescription *a = &info->pAttachments[i];
+         fprintf(stderr,
+                 "[drawdbg] render pass attachment %u fmt %d samples %u load %d store %d "
+                 "layout %d -> %d\n",
+                 i, (int)a->format, (unsigned)a->samples, (int)a->loadOp, (int)a->storeOp,
+                 (int)a->initialLayout, (int)a->finalLayout);
+      }
+      fflush(stderr);
+   }
+   if (!nodepth)
+      return;
+   for (uint32_t i = 0; i < info->subpassCount; i++) {
+      VkSubpassDescription *sp = (VkSubpassDescription *)&info->pSubpasses[i];
+      if (sp->pDepthStencilAttachment) {
+         sp->pDepthStencilAttachment = NULL;
+         fprintf(stderr, "[drawdbg] dropped depth attachment from subpass %u\n", i);
+         fflush(stderr);
+      }
+   }
+}
 
 static void
 vkr_dispatch_vkCreateRenderPass(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCreateRenderPass *args)
 {
    ((struct vkr_context *)dispatch->data)->winq_classic_rp = true;
+   winq_rp_edit((VkRenderPassCreateInfo *)args->pCreateInfo);
    vkr_render_pass_create_and_add(dispatch->data, args);
 }
 
