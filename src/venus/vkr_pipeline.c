@@ -6,6 +6,57 @@
 #include "vkr_pipeline.h"
 
 #include "vkr_pipeline_gen.h"
+#include "winq_dbg.h"
+#include <stdio.h>
+
+/* WINQ_PIPE (see winq_dbg.h): change classic-render-pass graphics pipelines
+ * to bisect which pipeline stage faults. The decoded create infos live in
+ * the decoder's writable memory, so they are edited in place. */
+static void
+winq_pipe_edit(struct vn_command_vkCreateGraphicsPipelines *args)
+{
+   const unsigned flags = winq_pipe_flags();
+   if (!flags || !args->pCreateInfos)
+      return;
+   for (uint32_t i = 0; i < args->createInfoCount; i++) {
+      VkGraphicsPipelineCreateInfo *info = (VkGraphicsPipelineCreateInfo *)&args->pCreateInfos[i];
+      if (info->renderPass == VK_NULL_HANDLE)
+         continue;
+      if ((flags & WINQ_PIPE_DISCARD) && info->pRasterizationState)
+         ((VkPipelineRasterizationStateCreateInfo *)info->pRasterizationState)
+            ->rasterizerDiscardEnable = VK_TRUE;
+      if ((flags & WINQ_PIPE_NOFRAG) && info->pStages) {
+         VkPipelineShaderStageCreateInfo *st = (VkPipelineShaderStageCreateInfo *)info->pStages;
+         for (uint32_t j = 0; j < info->stageCount; j++) {
+            if (st[j].stage != VK_SHADER_STAGE_FRAGMENT_BIT)
+               continue;
+            st[j] = st[info->stageCount - 1];
+            info->stageCount--;
+            break;
+         }
+      }
+      if ((flags & WINQ_PIPE_NOCOLOR) && info->pColorBlendState) {
+         const VkPipelineColorBlendStateCreateInfo *cb = info->pColorBlendState;
+         VkPipelineColorBlendAttachmentState *att =
+            (VkPipelineColorBlendAttachmentState *)cb->pAttachments;
+         for (uint32_t j = 0; att && j < cb->attachmentCount; j++)
+            att[j].colorWriteMask = 0;
+      }
+      if ((flags & WINQ_PIPE_NODEPTH) && info->pDepthStencilState) {
+         VkPipelineDepthStencilStateCreateInfo *ds =
+            (VkPipelineDepthStencilStateCreateInfo *)info->pDepthStencilState;
+         ds->depthTestEnable = VK_FALSE;
+         ds->depthWriteEnable = VK_FALSE;
+      }
+      static int lines;
+      if (lines < 20) {
+         lines++;
+         fprintf(stderr, "[pipedbg] edited render-pass pipeline: flags 0x%x stages %u\n", flags,
+                 info->stageCount);
+         fflush(stderr);
+      }
+   }
+}
 
 static void
 vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
@@ -114,6 +165,7 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct object_array arr;
 
+   winq_pipe_edit(args);
    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
       return;
 

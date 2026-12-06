@@ -65,6 +65,8 @@ winq_image_external_mode(void)
          mode = 2;
       else if (!strcmp(e, "alias") || !strcmp(e, "1"))
          mode = 1;
+      else if (!strcmp(e, "texture") || !strcmp(e, "3"))
+         mode = 3;
       else
          mode = 0;
    }
@@ -156,6 +158,39 @@ winq_depth_device_only_enabled(void)
       on = e && *e && *e != '0';
    }
    return on;
+}
+
+
+/* WINQ_PIPE: comma list applied to graphics pipelines that use a classic
+ * VkRenderPass (vkcube; DXVK uses dynamic rendering):
+ *   discard  rasterizer discard (vertex stage only)
+ *   nofrag   drop the fragment shader
+ *   nocolor  color write mask 0
+ *   nodepth  depth test and depth write off
+ */
+#define WINQ_PIPE_DISCARD 1u
+#define WINQ_PIPE_NOFRAG 2u
+#define WINQ_PIPE_NOCOLOR 4u
+#define WINQ_PIPE_NODEPTH 8u
+static inline unsigned
+winq_pipe_flags(void)
+{
+   static int flags = -1;
+   if (flags < 0) {
+      const char *e = getenv("WINQ_PIPE");
+      flags = 0;
+      if (e) {
+         if (strstr(e, "discard"))
+            flags |= WINQ_PIPE_DISCARD;
+         if (strstr(e, "nofrag"))
+            flags |= WINQ_PIPE_NOFRAG;
+         if (strstr(e, "nocolor"))
+            flags |= WINQ_PIPE_NOCOLOR;
+         if (strstr(e, "nodepth"))
+            flags |= WINQ_PIPE_NODEPTH;
+      }
+   }
+   return (unsigned)flags;
 }
 
 #endif

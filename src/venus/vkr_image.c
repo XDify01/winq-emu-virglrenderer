@@ -155,6 +155,9 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                       !winq_is_depth_stencil(info->format) &&
                       !(info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
          : mode == 1 ? !!(info->flags & VK_IMAGE_CREATE_ALIAS_BIT)
+         : mode == 3 ? (info->tiling == VK_IMAGE_TILING_LINEAR &&
+                        !(info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
          : false;
       if (want &&
           !vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)) {
