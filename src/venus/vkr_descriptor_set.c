@@ -6,6 +6,58 @@
 #include "vkr_descriptor_set.h"
 
 #include "vkr_descriptor_set_gen.h"
+#include "vkr_buffer.h"
+#include "vkr_context.h"
+#include "vkr_device_memory.h"
+#include "winq_dbg.h"
+#include <inttypes.h>
+#include <stdio.h>
+
+/* WINQ [drawdbg]: in a context with a classic render pass (vkcube), log
+ * each descriptor write and the memory behind buffer descriptors. */
+static void
+winq_log_desc_writes(struct vkr_context *ctx, uint32_t count, const VkWriteDescriptorSet *w)
+{
+   static int lines;
+   if (!winq_dbg_enabled() || !ctx->winq_classic_rp)
+      return;
+   for (uint32_t i = 0; i < count && lines < 60; i++) {
+      for (uint32_t j = 0; j < w[i].descriptorCount && lines < 60; j++) {
+         lines++;
+         const VkDescriptorType t = w[i].descriptorType;
+         if (w[i].pBufferInfo && (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                                  t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                                  t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                                  t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) {
+            const VkDescriptorBufferInfo *bi = &w[i].pBufferInfo[j];
+            const struct vkr_buffer *b = vkr_buffer_from_handle(bi->buffer);
+            const struct vkr_device_memory *m = b ? b->winq_mem : NULL;
+            fprintf(stderr,
+                    "[drawdbg] ctx %u write set %p binding %u[%u] type %d buffer %p size %" PRIu64
+                    " usage 0x%x off %" PRIu64 " range %" PRIu64 " | mem %p type %u props 0x%x "
+                    "size %" PRIu64 " at %" PRIu64 "%s%s\n",
+                    ctx->ctx_id, (void *)w[i].dstSet, w[i].dstBinding, j, (int)t, (void *)b,
+                    b ? (uint64_t)b->winq_size : 0, b ? b->winq_usage : 0,
+                    (uint64_t)bi->offset, (uint64_t)bi->range, (void *)m,
+                    m ? m->memory_type_index : 0, m ? m->property_flags : 0,
+                    m ? (uint64_t)m->allocation_size : 0, b ? (uint64_t)b->winq_offset : 0,
+                    !b ? " NO-BUFFER" : !m ? " UNBOUND" : "",
+                    m && m->exported ? " exported" : "");
+         } else if (w[i].pImageInfo) {
+            const VkDescriptorImageInfo *ii = &w[i].pImageInfo[j];
+            fprintf(stderr,
+                    "[drawdbg] ctx %u write set %p binding %u[%u] type %d view %p sampler %p "
+                    "layout %d\n",
+                    ctx->ctx_id, (void *)w[i].dstSet, w[i].dstBinding, j, (int)t,
+                    (void *)ii->imageView, (void *)ii->sampler, (int)ii->imageLayout);
+         } else {
+            fprintf(stderr, "[drawdbg] ctx %u write set %p binding %u[%u] type %d\n",
+                    ctx->ctx_id, (void *)w[i].dstSet, w[i].dstBinding, j, (int)t);
+         }
+      }
+   }
+   fflush(stderr);
+}
 
 static void
 vkr_dispatch_vkGetDescriptorSetLayoutSupport(
@@ -133,12 +185,14 @@ vkr_dispatch_vkFreeDescriptorSets(struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkUpdateDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkUpdateDescriptorSets(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkUpdateDescriptorSets *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   winq_log_desc_writes(dispatch->data, args->descriptorWriteCount,
+                        args->pDescriptorWrites);
    vn_replace_vkUpdateDescriptorSets_args_handle(args);
    vk->UpdateDescriptorSets(args->device, args->descriptorWriteCount,
                             args->pDescriptorWrites, args->descriptorCopyCount,

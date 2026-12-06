@@ -721,6 +721,9 @@ static void (*const vn_dispatch_table[346])(struct vn_dispatch_context *ctx, VkC
     [VK_COMMAND_TYPE_vkWriteResourceDescriptorMESA_EXT] = vn_dispatch_vkWriteResourceDescriptorMESA,
 };
 
+/* WINQ: records the command type for WINQ_CMD_TRACE (vkr_context.c) */
+void vkr_winq_trace_cmd(struct vn_dispatch_context *ctx, VkCommandTypeEXT cmd_type);
+
 static inline void vn_dispatch_command(struct vn_dispatch_context *ctx)
 {
     VkCommandTypeEXT cmd_type;
@@ -728,6 +731,7 @@ static inline void vn_dispatch_command(struct vn_dispatch_context *ctx)
 
     vn_decode_VkCommandTypeEXT(ctx->decoder, &cmd_type);
     vn_decode_VkFlags(ctx->decoder, &cmd_flags);
+    vkr_winq_trace_cmd(ctx, cmd_type);
 
     {
         if (cmd_type < 346 && vn_dispatch_table[cmd_type])

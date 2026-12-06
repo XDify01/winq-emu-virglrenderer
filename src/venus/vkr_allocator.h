@@ -43,6 +43,29 @@ vkr_allocator_resource_unmap(struct virgl_resource *res);
 int
 vkr_allocator_resource_readback(struct virgl_resource *res);
 
+/* WINQ: a private CPU view of a Vulkan-exported resource, opened on the
+ * device that made it (shadow-copied when device-local). For consumers on
+ * another GPU, which can't import the handle. */
+void *
+vkr_allocator_cpu_view_create(struct virgl_resource *res, void **map, uint64_t *out_size);
+int
+vkr_allocator_cpu_view_refresh(void *view);
+void
+vkr_allocator_cpu_view_destroy(void *view);
+
+#ifdef _WIN32
+/* WINQ: the same view, opened from an exported Win32 handle (not closed or
+ * kept by the call) on the GPU whose deviceUUID is given. Safe to call from
+ * any thread. */
+void *
+vkr_allocator_cpu_view_create_win32(void *handle,
+                                    const uint8_t *device_uuid,
+                                    uint32_t memory_type_index,
+                                    uint64_t size,
+                                    void **map,
+                                    uint64_t *out_size);
+#endif
+
 #else /* ENABLE_VENUS */
 
 #include "util/macros.h"
@@ -76,6 +99,24 @@ static inline int
 vkr_allocator_resource_readback(UNUSED struct virgl_resource *res)
 {
    return 0;
+}
+
+static inline void *
+vkr_allocator_cpu_view_create(UNUSED struct virgl_resource *res, UNUSED void **map,
+                              UNUSED uint64_t *out_size)
+{
+   return NULL;
+}
+
+static inline int
+vkr_allocator_cpu_view_refresh(UNUSED void *view)
+{
+   return -1;
+}
+
+static inline void
+vkr_allocator_cpu_view_destroy(UNUSED void *view)
+{
 }
 
 #endif /* ENABLE_VENUS */

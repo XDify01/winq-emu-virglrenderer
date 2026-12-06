@@ -6,6 +6,11 @@
 #include "vkr_command_buffer.h"
 
 #include "vkr_command_buffer_gen.h"
+#include "vkr_physical_device.h"
+#include "vkr_context.h"
+#include "vkr_render_pass.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
@@ -21,10 +26,88 @@
       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
    } while (0)
 
+/* WINQ_SKIP (see winq_dbg.h) */
+static void
+winq_skip_log(const char *what)
+{
+   static int lines;
+   if (lines >= 20)
+      return;
+   lines++;
+   fprintf(stderr, "[skipdbg] dropped %s\n", what);
+   fflush(stderr);
+}
+
+static bool
+winq_skip_in_rp(VkCommandBuffer handle)
+{
+   if (winq_skip_mode() != 2)
+      return false;
+   return vkr_command_buffer_from_handle(handle)->winq_skip_rp;
+}
+
+static bool
+winq_skip_begin_rp(VkCommandBuffer handle, const VkRenderPassBeginInfo *info)
+{
+   if (!info)
+      return false;
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
+   cmd->winq_in_cube_rp = info->renderArea.extent.width == 500 &&
+                          info->renderArea.extent.height == 500;
+   if (cmd->winq_in_cube_rp && winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 6) {
+         lines++;
+         fprintf(stderr,
+                 "[drawdbg] begin render pass %p framebuffer %p area %ux%u clears %u\n",
+                 (void *)info->renderPass, (void *)info->framebuffer,
+                 info->renderArea.extent.width, info->renderArea.extent.height,
+                 info->clearValueCount);
+         fflush(stderr);
+      }
+   }
+   if (winq_skip_mode() != 2)
+      return false;
+   cmd->winq_skip_rp = cmd->winq_in_cube_rp;
+   if (cmd->winq_skip_rp)
+      winq_skip_log("render pass 500x500");
+   return cmd->winq_skip_rp;
+}
+
+static bool
+winq_skip_end_rp(VkCommandBuffer handle)
+{
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
+   cmd->winq_in_cube_rp = false;
+   if (winq_skip_mode() != 2)
+      return false;
+   const bool skip = cmd->winq_skip_rp;
+   cmd->winq_skip_rp = false;
+   return skip;
+}
+
+static bool
+winq_skip_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
+{
+   if (winq_skip_in_rp(handle))
+      return true;
+   if (winq_skip_mode() == 1 && count == 36 && instances == 1) {
+      winq_skip_log("draw of 36 vertices");
+      return true;
+   }
+   return false;
+}
+
 static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCreateCommandPool *args)
 {
+   if (winq_dbg_enabled() && ((struct vkr_context *)dispatch->data)->winq_classic_rp) {
+      fprintf(stderr, "[drawdbg] ctx %u command pool family %u flags 0x%x\n",
+              ((struct vkr_context *)dispatch->data)->ctx_id,
+              args->pCreateInfo->queueFamilyIndex, args->pCreateInfo->flags);
+      fflush(stderr);
+   }
    struct vkr_command_pool *pool = vkr_command_pool_create_and_add(dispatch->data, args);
    if (!pool)
       return;
@@ -125,6 +208,9 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
 
+#ifdef _WIN32
+   cmd->winq_pass.count = 0;
+#endif
    vn_replace_vkBeginCommandBuffer_args_handle(args);
    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
 }
@@ -145,6 +231,16 @@ static void
 vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdBindPipeline *args)
 {
+   if (winq_dbg_enabled() &&
+       vkr_command_buffer_from_handle(args->commandBuffer)->winq_in_cube_rp) {
+      static int lines;
+      if (lines < 6) {
+         lines++;
+         fprintf(stderr, "[drawdbg] bind pipeline point %d pipeline %p\n",
+                 (int)args->pipelineBindPoint, (void *)args->pipeline);
+         fflush(stderr);
+      }
+   }
    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
 }
 
@@ -218,6 +314,26 @@ static void
 vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdBindDescriptorSets *args)
 {
+   if (vkr_command_buffer_from_handle(args->commandBuffer)->winq_in_cube_rp) {
+      if (winq_dbg_enabled()) {
+         static int lines;
+         if (lines < 6) {
+            lines++;
+            fprintf(stderr,
+                    "[drawdbg] bind descriptor sets point %d layout %p first %u count %u "
+                    "set0 %p dynamic %u\n",
+                    (int)args->pipelineBindPoint, (void *)args->layout, args->firstSet,
+                    args->descriptorSetCount,
+                    args->descriptorSetCount ? (void *)args->pDescriptorSets[0] : NULL,
+                    args->dynamicOffsetCount);
+            fflush(stderr);
+         }
+      }
+      if (winq_skip_mode() == 3) {
+         winq_skip_log("bind descriptor sets in 500x500 render pass");
+         return;
+      }
+   }
    VKR_CMD_CALL(CmdBindDescriptorSets, args, args->pipelineBindPoint, args->layout,
                 args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
                 args->dynamicOffsetCount, args->pDynamicOffsets);
@@ -242,6 +358,8 @@ static void
 vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
                        struct vn_command_vkCmdDraw *args)
 {
+   if (winq_skip_draw(args->commandBuffer, args->vertexCount, args->instanceCount))
+      return;
    VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
                 args->firstInstance);
 }
@@ -250,6 +368,8 @@ static void
 vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdDrawIndexed *args)
 {
+   if (winq_skip_draw(args->commandBuffer, args->indexCount, args->instanceCount))
+      return;
    VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
                 args->firstIndex, args->vertexOffset, args->firstInstance);
 }
@@ -440,10 +560,92 @@ vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
                 args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
 }
 
+/* WINQ: log image barriers that transfer queue family ownership (incl.
+ * EXTERNAL / FOREIGN_EXT) or touch PRESENT layouts, and with
+ * WINQ_FOREIGN_TO_EXTERNAL=1 rewrite FOREIGN_EXT to EXTERNAL.
+ */
+static bool
+winq_foreign_to_external(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_FOREIGN_TO_EXTERNAL");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
+static const char *
+winq_qf_name(uint32_t qf, char *buf, size_t n)
+{
+   if (qf == VK_QUEUE_FAMILY_IGNORED)
+      return "IGNORED";
+   if (qf == VK_QUEUE_FAMILY_EXTERNAL)
+      return "EXTERNAL";
+   if (qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return "FOREIGN";
+   snprintf(buf, n, "%u", qf);
+   return buf;
+}
+
+static void
+winq_barrier_check(struct vkr_command_buffer *cmd,
+                   const char *what,
+                   uint32_t *src_qf,
+                   uint32_t *dst_qf,
+                   VkImageLayout old_layout,
+                   VkImageLayout new_layout,
+                   const void *image)
+{
+   const bool foreign =
+      *src_qf == VK_QUEUE_FAMILY_FOREIGN_EXT || *dst_qf == VK_QUEUE_FAMILY_FOREIGN_EXT;
+   const bool transfer = *src_qf != *dst_qf;
+   const bool present = old_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+                        new_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+                        old_layout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR ||
+                        new_layout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR;
+   if (!transfer && !present)
+      return;
+
+   if (winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 200) {
+         lines++;
+         char a[16], b[16];
+         fprintf(stderr,
+                 "[barrierdbg] %s gpu \"%s\" image %p qf %s -> %s layout %d -> %d%s\n", what,
+                 cmd->device->physical_device->properties.deviceName, image,
+                 winq_qf_name(*src_qf, a, sizeof(a)), winq_qf_name(*dst_qf, b, sizeof(b)),
+                 (int)old_layout, (int)new_layout,
+                 foreign && winq_foreign_to_external() ? " (FOREIGN->EXTERNAL)" : "");
+         fflush(stderr);
+      }
+   }
+
+   if (foreign && winq_foreign_to_external()) {
+      if (*src_qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+         *src_qf = VK_QUEUE_FAMILY_EXTERNAL;
+      if (*dst_qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+         *dst_qf = VK_QUEUE_FAMILY_EXTERNAL;
+   }
+}
+
 static void
 vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdPipelineBarrier *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   for (uint32_t i = 0; i < args->imageMemoryBarrierCount; i++) {
+      VkImageMemoryBarrier *b = (VkImageMemoryBarrier *)&args->pImageMemoryBarriers[i];
+      winq_barrier_check(cmd, "barrier", &b->srcQueueFamilyIndex, &b->dstQueueFamilyIndex,
+                         b->oldLayout, b->newLayout, (const void *)b->image);
+   }
+   for (uint32_t i = 0; i < args->bufferMemoryBarrierCount; i++) {
+      VkBufferMemoryBarrier *b = (VkBufferMemoryBarrier *)&args->pBufferMemoryBarriers[i];
+      winq_barrier_check(cmd, "buffer barrier", &b->srcQueueFamilyIndex,
+                         &b->dstQueueFamilyIndex, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_UNDEFINED, (const void *)b->buffer);
+   }
    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
@@ -501,6 +703,12 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdBeginRenderPass *args)
 {
+   if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
+      return;
+#ifdef _WIN32
+   vkr_winq_shadow_begin(vkr_command_buffer_from_handle(args->commandBuffer),
+                         args->pRenderPassBegin);
+#endif
    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
 }
 
@@ -508,6 +716,8 @@ static void
 vkr_dispatch_vkCmdNextSubpass(UNUSED struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdNextSubpass *args)
 {
+   if (winq_skip_in_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdNextSubpass, args, args->contents);
 }
 
@@ -515,7 +725,16 @@ static void
 vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdEndRenderPass *args)
 {
+   if (winq_skip_end_rp(args->commandBuffer))
+      return;
+#ifdef _WIN32
+   /* look up before VKR_CMD_CALL replaces the handle with the host one */
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRenderPass, args);
+#ifdef _WIN32
+   vkr_winq_shadow_end(winq_cmd);
+#endif
 }
 
 static void
@@ -546,6 +765,12 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdBeginRenderPass2 *args)
 {
+   if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
+      return;
+#ifdef _WIN32
+   vkr_winq_shadow_begin(vkr_command_buffer_from_handle(args->commandBuffer),
+                         args->pRenderPassBegin);
+#endif
    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
                 args->pSubpassBeginInfo);
 }
@@ -554,6 +779,8 @@ static void
 vkr_dispatch_vkCmdNextSubpass2(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdNextSubpass2 *args)
 {
+   if (winq_skip_in_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdNextSubpass2, args, args->pSubpassBeginInfo, args->pSubpassEndInfo);
 }
 
@@ -561,7 +788,16 @@ static void
 vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdEndRenderPass2 *args)
 {
+   if (winq_skip_end_rp(args->commandBuffer))
+      return;
+#ifdef _WIN32
+   /* look up before VKR_CMD_CALL replaces the handle with the host one */
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
+#ifdef _WIN32
+   vkr_winq_shadow_end(winq_cmd);
+#endif
 }
 
 static void
@@ -797,6 +1033,16 @@ static void
 vkr_dispatch_vkCmdBeginRendering(UNUSED struct vn_dispatch_context *ctx,
                                  struct vn_command_vkCmdBeginRendering *args)
 {
+#ifdef _WIN32
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   vkr_winq_rendering_begin(cmd, args->pRenderingInfo);
+   if (cmd->winq_pass.count) {
+      vn_replace_vkCmdBeginRendering_args_handle(args);
+      vkr_winq_rendering_substitute(cmd, args->pRenderingInfo);
+      cmd->device->proc_table.CmdBeginRendering(args->commandBuffer, args->pRenderingInfo);
+      return;
+   }
+#endif
    VKR_CMD_CALL(CmdBeginRendering, args, args->pRenderingInfo);
 }
 
@@ -804,13 +1050,32 @@ static void
 vkr_dispatch_vkCmdEndRendering(UNUSED struct vn_dispatch_context *ctx,
                                struct vn_command_vkCmdEndRendering *args)
 {
+#ifdef _WIN32
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRendering, args);
+#ifdef _WIN32
+   vkr_winq_shadow_end(winq_cmd);
+#endif
 }
 
 static void
 vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
                                    struct vn_command_vkCmdPipelineBarrier2 *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   const VkDependencyInfo *dep = args->pDependencyInfo;
+   for (uint32_t i = 0; dep && i < dep->imageMemoryBarrierCount; i++) {
+      VkImageMemoryBarrier2 *b = (VkImageMemoryBarrier2 *)&dep->pImageMemoryBarriers[i];
+      winq_barrier_check(cmd, "barrier2", &b->srcQueueFamilyIndex, &b->dstQueueFamilyIndex,
+                         b->oldLayout, b->newLayout, (const void *)b->image);
+   }
+   for (uint32_t i = 0; dep && i < dep->bufferMemoryBarrierCount; i++) {
+      VkBufferMemoryBarrier2 *b = (VkBufferMemoryBarrier2 *)&dep->pBufferMemoryBarriers[i];
+      winq_barrier_check(cmd, "buffer barrier2", &b->srcQueueFamilyIndex,
+                         &b->dstQueueFamilyIndex, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_UNDEFINED, (const void *)b->buffer);
+   }
    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
 }
 

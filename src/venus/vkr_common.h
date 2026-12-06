@@ -350,4 +350,44 @@ vkr_seqno_ge(uint32_t a, uint32_t b)
    return (a - b) <= INT32_MAX;
 }
 
+/* WINQ: an image's create params as the host saw them, for [binddbg] */
+struct vkr_winq_image_params {
+   bool valid;
+   bool external; /* chained VkExternalMemoryImageCreateInfo */
+   VkImageType type;
+   VkFormat format;
+   VkExtent3D extent;
+   VkImageTiling tiling;
+   VkImageUsageFlags usage;
+   VkImageCreateFlags flags;
+   uint32_t mips, layers, samples;
+};
+
+
+/* WINQ: image view create params, for the LINEAR colour shadow */
+struct vkr_winq_view_params {
+   bool valid;
+   VkImage image; /* host handle */
+   struct vkr_winq_image_params img;
+   VkImageViewType type;
+   VkFormat format;
+   VkComponentMapping components;
+   VkImageSubresourceRange range;
+};
+
+#define VKR_WINQ_MAX_SHADOW 8
+
+/* render pass state a command buffer keeps between begin and end */
+struct vkr_winq_fb_shadow;
+struct vkr_winq_shadow_pass {
+   uint32_t count; /* 0: no shadowed render pass / rendering active */
+   struct vkr_winq_fb_shadow *sh[VKR_WINQ_MAX_SHADOW];
+   bool suspending; /* dynamic rendering suspended: copy back at the resume's end */
+   uint32_t color[VKR_WINQ_MAX_SHADOW]; /* dynamic rendering: colour attachment index */
+   VkRect2D area;
+   VkImageLayout initial[VKR_WINQ_MAX_SHADOW];
+   VkImageLayout final[VKR_WINQ_MAX_SHADOW];
+   bool store[VKR_WINQ_MAX_SHADOW];
+};
+
 #endif /* VKR_COMMON_H */

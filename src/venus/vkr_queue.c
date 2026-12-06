@@ -16,6 +16,77 @@
 #include "vkr_context.h"
 #include "vkr_physical_device.h"
 #include "vkr_queue_gen.h"
+#include "vkr_device_memory.h"
+#include "winq_dbg.h"
+
+#define WINQ_LOST(what, ctx, dev, r)                                                      \
+   do {                                                                                  \
+      winq_log_lost((what), (int)(r), (ctx) ? (ctx)->ctx_id : 0,                         \
+                    (ctx) ? (ctx)->debug_name : NULL,                                    \
+                    (dev)->physical_device->properties.deviceName);                      \
+      if ((r) == VK_ERROR_DEVICE_LOST) {                                                 \
+         vkr_device_winq_report_fault(dev);                                              \
+         vkr_context_winq_dump_trace((ctx), (what));                                     \
+      }                                                                                  \
+   } while (0)
+
+static void
+winq_log_submit(const char *what,
+                struct vkr_context *ctx,
+                struct vkr_queue *queue,
+                uint32_t submit_count,
+                uint32_t waits,
+                uint32_t cmds,
+                uint32_t signals,
+                bool fence,
+                VkResult r)
+{
+   if (!winq_submit_dbg_enabled())
+      return;
+   fprintf(stderr,
+           "[submitdbg] %s ctx %u (%s) gpu \"%s\" family %u submits %u waits %u cmdbufs %u "
+           "signals %u fence %d -> %d\n",
+           what, ctx ? ctx->ctx_id : 0, ctx && ctx->debug_name ? ctx->debug_name : "?",
+           queue->device->physical_device->properties.deviceName, queue->family,
+           submit_count, waits, cmds, signals, (int)fence, (int)r);
+   fflush(stderr);
+}
+
+/* WINQ_SUBMIT_SYNC: wait for everything submitted so far on this queue,
+ * up to 2 s, so a device loss shows up on the submit that caused it. */
+static void
+winq_submit_sync(struct vkr_context *ctx, struct vkr_queue *queue, const char *what)
+{
+   if (!winq_submit_sync_enabled())
+      return;
+   struct vkr_device *dev = queue->device;
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   static uint32_t serial;
+   const uint32_t n = ++serial;
+
+   const VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   VkFence fence;
+   if (vk->CreateFence(dev->base.handle.device, &info, NULL, &fence) != VK_SUCCESS)
+      return;
+   mtx_lock(&queue->vk_mutex);
+   VkResult r = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, fence);
+   mtx_unlock(&queue->vk_mutex);
+   if (r == VK_SUCCESS)
+      r = vk->WaitForFences(dev->base.handle.device, 1, &fence, VK_TRUE, 2000000000ull);
+
+   if (r == VK_ERROR_DEVICE_LOST) {
+      fprintf(stderr, "[syncdbg] %s #%u ctx %u (%s): device lost while this submit ran\n",
+              what, n, ctx ? ctx->ctx_id : 0, ctx && ctx->debug_name ? ctx->debug_name : "?");
+      fflush(stderr);
+      WINQ_LOST(what, ctx, dev, r);
+   } else if (r == VK_TIMEOUT) {
+      fprintf(stderr, "[syncdbg] %s #%u ctx %u: still running after 2 s\n", what, n,
+              ctx ? ctx->ctx_id : 0);
+      fflush(stderr);
+      return; /* fence may still be pending; leak it */
+   }
+   vk->DestroyFence(dev->base.handle.device, fence, NULL);
+}
 
 static struct vkr_queue *
 vkr_device_get_any_queue(struct vkr_device *dev)
@@ -263,6 +334,9 @@ vkr_queue_thread(void *arg)
                                     ns_per_sec * 3);
       }
 
+      if (!sync->device_lost)
+         WINQ_LOST("sync thread WaitForFences", ctx, dev, result);
+
       mtx_lock(&queue->sync_thread.mutex);
 
       if (result == VK_TIMEOUT)
@@ -448,19 +522,37 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkQueueSubmit *args)
 {
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+   const bool has_fence = args->fence != VK_NULL_HANDLE;
 
    vn_replace_vkQueueSubmit_args_handle(args);
+
+   vkr_device_memory_win32_sync_mirrors(queue->device);
 
    mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
    mtx_unlock(&queue->vk_mutex);
+
+   WINQ_LOST("vkQueueSubmit", (struct vkr_context *)dispatch->data, queue->device,
+             args->ret);
+   if (args->ret == VK_SUCCESS)
+      winq_submit_sync(dispatch->data, queue, "vkQueueSubmit");
+   if (winq_submit_dbg_enabled()) {
+      uint32_t w = 0, c = 0, sg = 0;
+      for (uint32_t i = 0; i < args->submitCount; i++) {
+         w += args->pSubmits[i].waitSemaphoreCount;
+         c += args->pSubmits[i].commandBufferCount;
+         sg += args->pSubmits[i].signalSemaphoreCount;
+      }
+      winq_log_submit("vkQueueSubmit", dispatch->data, queue, args->submitCount, w, c, sg,
+                      has_fence, args->ret);
+   }
 }
 
 static void
@@ -489,19 +581,37 @@ vkr_dispatch_vkQueueWaitIdle(struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkQueueSubmit2 *args)
 {
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
 
+   const bool has_fence = args->fence != VK_NULL_HANDLE;
    vn_replace_vkQueueSubmit2_args_handle(args);
+
+   vkr_device_memory_win32_sync_mirrors(queue->device);
 
    mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
    mtx_unlock(&queue->vk_mutex);
+
+   WINQ_LOST("vkQueueSubmit2", (struct vkr_context *)dispatch->data, queue->device,
+             args->ret);
+   if (args->ret == VK_SUCCESS)
+      winq_submit_sync(dispatch->data, queue, "vkQueueSubmit2");
+   if (winq_submit_dbg_enabled()) {
+      uint32_t w = 0, c = 0, sg = 0;
+      for (uint32_t i = 0; i < args->submitCount; i++) {
+         w += args->pSubmits[i].waitSemaphoreInfoCount;
+         c += args->pSubmits[i].commandBufferInfoCount;
+         sg += args->pSubmits[i].signalSemaphoreInfoCount;
+      }
+      winq_log_submit("vkQueueSubmit2", dispatch->data, queue, args->submitCount, w, c, sg,
+                      has_fence, args->ret);
+   }
 }
 
 static void
@@ -530,7 +640,7 @@ vkr_dispatch_vkResetFences(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkGetFenceStatus(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkGetFenceStatus *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -538,10 +648,11 @@ vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkGetFenceStatus_args_handle(args);
    args->ret = vk->GetFenceStatus(args->device, args->fence);
+   WINQ_LOST("vkGetFenceStatus", (struct vkr_context *)dispatch->data, dev, args->ret);
 }
 
 static void
-vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkWaitForFences(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkWaitForFences *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -550,6 +661,7 @@ vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
    vn_replace_vkWaitForFences_args_handle(args);
    args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
                                  args->waitAll, args->timeout);
+   WINQ_LOST("vkWaitForFences", (struct vkr_context *)dispatch->data, dev, args->ret);
 }
 
 static void
@@ -613,7 +725,7 @@ vkr_dispatch_vkDestroySemaphore(struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkGetSemaphoreCounterValue(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkGetSemaphoreCounterValue *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -621,10 +733,12 @@ vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispa
 
    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
    args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
+   WINQ_LOST("vkGetSemaphoreCounterValue", (struct vkr_context *)dispatch->data, dev,
+             args->ret);
 }
 
 static void
-vkr_dispatch_vkWaitSemaphores(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkWaitSemaphores(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkWaitSemaphores *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -632,6 +746,7 @@ vkr_dispatch_vkWaitSemaphores(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkWaitSemaphores_args_handle(args);
    args->ret = vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
+   WINQ_LOST("vkWaitSemaphores", (struct vkr_context *)dispatch->data, dev, args->ret);
 }
 
 static void
@@ -711,6 +826,8 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
    const VkSemaphore semaphore = res_info->semaphore;
    if (!queue || !vkr_queue_submit_empty(queue, 0, NULL, NULL, 1, &semaphore, false))
       vkr_context_set_fatal(ctx);
+   else
+      winq_submit_sync(ctx, queue, "ImportSemaphoreResourceMESA");
 #else
    const VkImportSemaphoreFdInfoKHR import_info = {
       .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,

@@ -21,12 +21,20 @@ struct vkr_image {
     * tiling), but on the host we need VK_IMAGE_ASPECT_COLOR_BIT (the
     * aspect valid for LINEAR). */
    bool dma_buf_shim_linear;
+
+   /* WINQ: create params, for [binddbg] */
+   struct vkr_winq_image_params winq;
 #endif
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
 struct vkr_image_view {
    struct vkr_object base;
+#ifdef _WIN32
+   struct vkr_winq_view_params winq;
+   /* tiled shadow for dynamic rendering (vkr_render_pass.c), lazily made */
+   struct vkr_winq_fb_shadow *winq_shadow;
+#endif
 };
 VKR_DEFINE_OBJECT_CAST(image_view, VK_OBJECT_TYPE_IMAGE_VIEW, VkImageView)
 

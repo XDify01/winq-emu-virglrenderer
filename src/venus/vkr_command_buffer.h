@@ -21,6 +21,15 @@ struct vkr_command_buffer {
    struct vkr_object base;
 
    struct vkr_device *device;
+
+   /* WINQ_SKIP=rp: inside a render pass being dropped */
+   bool winq_skip_rp;
+   /* inside a 500x500 render pass (vkcube's), for [drawdbg] and WINQ_SKIP=desc */
+   bool winq_in_cube_rp;
+#ifdef _WIN32
+   /* active render pass using LINEAR colour shadows */
+   struct vkr_winq_shadow_pass winq_pass;
+#endif
 };
 VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
 

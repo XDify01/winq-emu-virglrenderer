@@ -63,6 +63,11 @@ struct vkr_device {
    struct list_head objects;
 
    mtx_t vk_api_mutex;
+
+   /* WINQ: VK_EXT_device_fault, enabled under WINQ_VIRGL_DEBUG to report why
+    * the device was lost */
+   PFN_vkGetDeviceFaultInfoEXT winq_get_fault_info;
+   bool winq_fault_reported;
 };
 VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
 
@@ -71,6 +76,10 @@ vkr_context_init_device_dispatch(struct vkr_context *ctx);
 
 void
 vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy_vk);
+
+/* WINQ: log VK_EXT_device_fault info once, after VK_ERROR_DEVICE_LOST */
+void
+vkr_device_winq_report_fault(struct vkr_device *dev);
 
 VkResult
 vkr_device_get_fence_fd(struct vkr_device *dev,

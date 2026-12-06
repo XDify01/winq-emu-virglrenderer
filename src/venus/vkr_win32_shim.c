@@ -5,6 +5,7 @@
 
 #ifdef _WIN32
 
+#include "winq_dbg.h"
 #include "vkr_win32_shim.h"
 
 #include <windows.h>
@@ -275,7 +276,8 @@ vkr_win32_CreateImage(VkDevice device,
       }
    }
    if (ext_info && ext_info->handleTypes &&
-       info_in->tiling != VK_IMAGE_TILING_LINEAR) {
+       info_in->tiling != VK_IMAGE_TILING_LINEAR &&
+       !winq_external_tiling_optimal()) {
       info_local = *info_in;
       info_local.tiling = VK_IMAGE_TILING_LINEAR;
       info_in = &info_local;
