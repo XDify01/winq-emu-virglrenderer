@@ -40,6 +40,10 @@ struct vkr_device_memory {
     * vkr_device_memory_win32_sync_mirrors). */
    void *winq_mirror;
    bool winq_imported;
+   /* image bound to this memory, and, for an import, the image the exporter
+    * bound to its memory */
+   struct vkr_winq_image_params winq_bound;
+   struct vkr_winq_image_params winq_exporter_img;
 #endif
 };
 VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
@@ -57,6 +61,11 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                               struct virgl_context_blob *out_blob);
 
 #ifdef _WIN32
+/* Record the image bound to mem (and, if exported, in its export entry). */
+void
+vkr_device_memory_win32_note_bind(struct vkr_device_memory *mem,
+                                  const struct vkr_winq_image_params *img);
+
 /* Copy cross-GPU mirrors to/from their exporter's memory. Call before a
  * queue submit on dev. */
 void

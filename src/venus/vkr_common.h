@@ -350,4 +350,17 @@ vkr_seqno_ge(uint32_t a, uint32_t b)
    return (a - b) <= INT32_MAX;
 }
 
+/* WINQ: an image's create params as the host saw them, for [binddbg] */
+struct vkr_winq_image_params {
+   bool valid;
+   bool external; /* chained VkExternalMemoryImageCreateInfo */
+   VkImageType type;
+   VkFormat format;
+   VkExtent3D extent;
+   VkImageTiling tiling;
+   VkImageUsageFlags usage;
+   VkImageCreateFlags flags;
+   uint32_t mips, layers, samples;
+};
+
 #endif /* VKR_COMMON_H */

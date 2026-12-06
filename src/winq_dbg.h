@@ -31,6 +31,21 @@ winq_external_tiling_optimal(void)
    return optimal;
 }
 
+/* WINQ_LINEAR_COLOR=1: create plain 2D colour images LINEAR on the host
+ * when the GPU allows it, so images shared between guest contexts without
+ * external-memory create info (D3D11 shared textures) get one layout on
+ * both sides. A diagnostic switch. */
+static inline bool
+winq_linear_color(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_LINEAR_COLOR");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
 /* WINQ: log every Vulkan call that reports VK_ERROR_DEVICE_LOST (-4), with
  * the context and GPU, so the first loss can be told from the fallout. */
 #include <stdio.h>

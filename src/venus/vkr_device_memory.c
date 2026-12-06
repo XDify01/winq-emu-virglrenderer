@@ -43,6 +43,7 @@ struct vkr_win32_export_entry {
    uint32_t property_flags;
    bool luid_valid;
    bool dedicated;
+   struct vkr_winq_image_params img; /* image the exporter bound */
 };
 
 #define VKR_WIN32_MAX_EXPORTS 1024
@@ -89,6 +90,7 @@ vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
       e->luid_valid = pdev->id_properties.deviceLUIDValid;
       e->dedicated = mem->dedicated;
       e->property_flags = mem->property_flags;
+      e->img = mem->winq_bound;
       memcpy(e->uuid, pdev->id_properties.deviceUUID, VK_UUID_SIZE);
       memcpy(e->luid, pdev->id_properties.deviceLUID, VK_LUID_SIZE);
       ref = NULL;
@@ -97,6 +99,21 @@ vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
 
    if (ref)
       CloseHandle(ref);
+}
+
+void
+vkr_device_memory_win32_note_bind(struct vkr_device_memory *mem,
+                                  const struct vkr_winq_image_params *img)
+{
+   mem->winq_bound = *img;
+   if (!mem->exported)
+      return;
+   AcquireSRWLockExclusive(&vkr_win32_export_lock);
+   for (int i = 0; i < vkr_win32_export_count; i++) {
+      if (vkr_win32_exports[i].mem == mem)
+         vkr_win32_exports[i].img = *img;
+   }
+   ReleaseSRWLockExclusive(&vkr_win32_export_lock);
 }
 
 static void
@@ -125,7 +142,8 @@ vkr_win32_export_lookup(HANDLE handle,
                         uint64_t *out_size,
                         bool *out_dedicated,
                         uint8_t *out_uuid,
-                        uint32_t *out_props)
+                        uint32_t *out_props,
+                        struct vkr_winq_image_params *out_img)
 {
    int found = 0;
    AcquireSRWLockShared(&vkr_win32_export_lock);
@@ -140,6 +158,8 @@ vkr_win32_export_lookup(HANDLE handle,
             memcpy(out_uuid, e->uuid, VK_UUID_SIZE);
          if (out_props)
             *out_props = e->property_flags;
+         if (out_img)
+            *out_img = e->img;
          found = 1;
          if (importer && e->luid_valid && importer->id_properties.deviceLUIDValid &&
              memcmp(e->luid, importer->id_properties.deviceLUID, VK_LUID_SIZE)) {
@@ -692,6 +712,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    uint64_t cross_src_size = 0;
    uint8_t exp_uuid[VK_UUID_SIZE] = { 0 };
    uint32_t exp_props = 0;
+   struct vkr_winq_image_params exp_img = { 0 };
 #endif
    const void *import_info = NULL;
    VkImportMemoryResourceInfoMESA *res_info = NULL;
@@ -723,7 +744,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
          bool exp_dedicated = false;
          const int exp_found =
             vkr_win32_export_lookup(local_import_win32_info.handle, physical_dev, &exp_type,
-                                    &exp_size, &exp_dedicated, exp_uuid, &exp_props);
+                                    &exp_size, &exp_dedicated, exp_uuid, &exp_props,
+                                    &exp_img);
          if (exp_found < 0) {
             /* Exported on another GPU: the handle cannot be imported here.
              * The guest gets no reply to this call, so it must not fail.
@@ -1007,6 +1029,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
 #ifdef _WIN32
    mem->winq_imported = res_info != NULL;
+   mem->winq_exporter_img = exp_img;
    if (cross_gpu) {
       if (cross_view) {
          mem->winq_mirror = vkr_win32_mirror_create(dev, mem, cross_view, cross_src,
@@ -1089,7 +1112,7 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
    if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF || res->fd_type == VIRGL_RESOURCE_FD_OPAQUE)
       exp_found = vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd),
                                           dev->physical_device, &exp_type, &exp_size, NULL,
-                                          NULL, NULL);
+                                          NULL, NULL, NULL);
    if (exp_found < 0) {
       /* Exported on another GPU. The import will be mirrored in local
        * host-visible memory (see vkr_dispatch_vkAllocateMemory), so offer

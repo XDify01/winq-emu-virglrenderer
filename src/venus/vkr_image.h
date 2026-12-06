@@ -22,14 +22,8 @@ struct vkr_image {
     * aspect valid for LINEAR). */
    bool dma_buf_shim_linear;
 
-   /* WINQ: create params of external images, for [binddbg] */
-   bool winq_external;
-   VkFormat winq_format;
-   VkExtent3D winq_extent;
-   VkImageTiling winq_tiling; /* as created on the host */
-   VkImageUsageFlags winq_usage;
-   VkImageCreateFlags winq_flags;
-   uint32_t winq_mips, winq_layers, winq_samples;
+   /* WINQ: create params, for [binddbg] */
+   struct vkr_winq_image_params winq;
 #endif
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
