@@ -139,6 +139,44 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
       winq_maybe_force_linear(dev, (VkImageCreateInfo *)args->pCreateInfo);
 #endif
 
+#ifdef _WIN32
+   /* An image the guest made without VkExternalMemoryImageCreateInfo can
+    * still be bound to memory imported from another context (Venera's
+    * swapchain images alias DXVK's D3D11 textures this way). NVIDIA's
+    * Windows driver then faults writing through a NULL GPU address. Make
+    * such images external on the host so the import is legal. */
+   VkExternalMemoryImageCreateInfo winq_ext_info;
+   {
+      VkImageCreateInfo *info = (VkImageCreateInfo *)args->pCreateInfo;
+      const int mode = winq_image_external_mode();
+      const bool want =
+         mode == 2 ? (info->imageType == VK_IMAGE_TYPE_2D &&
+                      info->samples == VK_SAMPLE_COUNT_1_BIT &&
+                      !winq_is_depth_stencil(info->format) &&
+                      !(info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+         : mode == 1 ? !!(info->flags & VK_IMAGE_CREATE_ALIAS_BIT)
+         : false;
+      if (want &&
+          !vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)) {
+         winq_ext_info = (VkExternalMemoryImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .pNext = info->pNext,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+         };
+         info->pNext = &winq_ext_info;
+         static int lines;
+         if (winq_dbg_enabled() && lines < 100) {
+            lines++;
+            fprintf(stderr, "[binddbg] made external: %ux%u fmt %d %s usage 0x%x flags 0x%x\n",
+                    info->extent.width, info->extent.height, (int)info->format,
+                    info->tiling == VK_IMAGE_TILING_LINEAR ? "LINEAR" : "OPTIMAL",
+                    info->usage, info->flags);
+            fflush(stderr);
+         }
+      }
+   }
+#endif
+
    struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
 #ifdef _WIN32
    if (img && shim_linear)

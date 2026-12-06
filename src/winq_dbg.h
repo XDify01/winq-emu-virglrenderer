@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
 static inline bool
 winq_dbg_enabled(void)
@@ -44,6 +45,30 @@ winq_linear_color(void)
       on = e && *e && *e != '0';
    }
    return on;
+}
+
+/* WINQ: WINQ_IMAGE_EXTERNAL picks which images the host creates as
+ * external (OPAQUE_WIN32) when the guest chained no
+ * VkExternalMemoryImageCreateInfo. 0 = none, 1 = images with ALIAS_BIT
+ * (swapchain images that alias another context's memory), 2 = every
+ * single-sample 2D color image. Any value other than "alias"/"all"/"1"/"2"
+ * means none. */
+static inline int
+winq_image_external_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *e = getenv("WINQ_IMAGE_EXTERNAL");
+      if (!e || !*e)
+         mode = 0;
+      else if (!strcmp(e, "all") || !strcmp(e, "2"))
+         mode = 2;
+      else if (!strcmp(e, "alias") || !strcmp(e, "1"))
+         mode = 1;
+      else
+         mode = 0;
+   }
+   return mode;
 }
 
 /* WINQ: log every Vulkan call that reports VK_ERROR_DEVICE_LOST (-4), with
