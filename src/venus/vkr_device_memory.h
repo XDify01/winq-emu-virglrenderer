@@ -29,6 +29,9 @@ struct vkr_device_memory {
    uint64_t allocation_size;
    uint32_t memory_type_index;
 
+   /* allocated with VkMemoryDedicatedAllocateInfo naming an image/buffer */
+   bool dedicated;
+
    bool exported;
 };
 VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)

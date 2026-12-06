@@ -31,4 +31,32 @@ winq_external_tiling_optimal(void)
    return optimal;
 }
 
+/* WINQ: log every Vulkan call that reports VK_ERROR_DEVICE_LOST (-4), with
+ * the context and GPU, so the first loss can be told from the fallout. */
+#include <stdio.h>
+static inline void
+winq_log_lost(const char *what, int result, unsigned ctx_id, const char *ctx_name,
+              const char *gpu)
+{
+   static int count;
+   if (result != -4 || !winq_dbg_enabled() || count >= 50)
+      return;
+   count++;
+   fprintf(stderr, "[lostdbg] %s -> VK_ERROR_DEVICE_LOST ctx %u (%s) gpu \"%s\"\n", what,
+           ctx_id, ctx_name ? ctx_name : "?", gpu ? gpu : "?");
+   fflush(stderr);
+}
+
+/* WINQ: WINQ_SUBMIT_DEBUG=1 logs every guest queue submit (counts only). */
+static inline bool
+winq_submit_dbg_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *e = getenv("WINQ_SUBMIT_DEBUG");
+      enabled = e && *e && *e != '0';
+   }
+   return enabled;
+}
+
 #endif

@@ -39,6 +39,7 @@ struct vkr_win32_export_entry {
    uint64_t allocation_size;
    uint8_t luid[VK_LUID_SIZE]; /* exporting GPU */
    bool luid_valid;
+   bool dedicated;
 };
 
 #define VKR_WIN32_MAX_EXPORTS 1024
@@ -83,6 +84,7 @@ vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
       const struct vkr_physical_device *pdev = mem->device->physical_device;
       struct vkr_win32_export_entry *e = &vkr_win32_exports[vkr_win32_export_count - 1];
       e->luid_valid = pdev->id_properties.deviceLUIDValid;
+      e->dedicated = mem->dedicated;
       memcpy(e->luid, pdev->id_properties.deviceLUID, VK_LUID_SIZE);
       ref = NULL;
    }
@@ -115,7 +117,8 @@ static int
 vkr_win32_export_lookup(HANDLE handle,
                         const struct vkr_physical_device *importer,
                         uint32_t *out_type,
-                        uint64_t *out_size)
+                        uint64_t *out_size,
+                        bool *out_dedicated)
 {
    int found = 0;
    AcquireSRWLockShared(&vkr_win32_export_lock);
@@ -124,6 +127,8 @@ vkr_win32_export_lookup(HANDLE handle,
       if (vkr_win32_same_object(e->ref, handle)) {
          *out_type = e->memory_type_index;
          *out_size = e->allocation_size;
+         if (out_dedicated)
+            *out_dedicated = e->dedicated;
          found = 1;
          if (importer && e->luid_valid && importer->id_properties.deviceLUIDValid &&
              memcmp(e->luid, importer->id_properties.deviceLUID, VK_LUID_SIZE)) {
@@ -445,6 +450,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
    uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+
    if (winq_dbg_enabled()) {
       if (winq_dbg_enabled())
          fprintf(stderr, "[blobdbg] alloc enter id %" PRIu64 " size %" PRIu64 " type %u pNext:",
@@ -495,8 +501,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       if (import_info == (const void *)&local_import_win32_info) {
          uint32_t exp_type;
          uint64_t exp_size;
-         const int exp_found = vkr_win32_export_lookup(
-            local_import_win32_info.handle, physical_dev, &exp_type, &exp_size);
+         bool exp_dedicated = false;
+         const int exp_found =
+            vkr_win32_export_lookup(local_import_win32_info.handle, physical_dev, &exp_type,
+                                    &exp_size, &exp_dedicated);
          if (exp_found < 0) {
             /* exported on another GPU: the handle cannot be imported here */
             CloseHandle(local_import_win32_info.handle);
@@ -516,6 +524,29 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
                alloc_info->memoryTypeIndex = exp_type;
                alloc_info->allocationSize = exp_size;
             }
+
+            /* An opaque import must be dedicated exactly when the export was
+             * (VUID-VkMemoryDedicatedAllocateInfo-image-01878). Guest WSI
+             * imports swapchain memory as dedicated even when the exporting
+             * context (e.g. vkd3d-proton) allocated it plain; NVIDIA can lose
+             * the device on such memory. Drop the dedicated info in that case.
+             */
+            VkBaseInStructure *prev_ded = vkr_find_prev_struct(
+               alloc_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+            const VkMemoryDedicatedAllocateInfo *imp_ded =
+               prev_ded ? (const VkMemoryDedicatedAllocateInfo *)prev_ded->pNext : NULL;
+            const bool imp_dedicated = imp_ded && (imp_ded->image || imp_ded->buffer);
+            const char *keep = getenv("WINQ_IMPORT_KEEP_DEDICATED");
+            const bool strip = imp_dedicated && !exp_dedicated && !(keep && *keep && *keep != '0');
+            if (winq_dbg_enabled() && imp_dedicated != exp_dedicated) {
+               fprintf(stderr,
+                       "[importdbg] venus: import dedicated mismatch: exporter %d importer %d%s\n",
+                       (int)exp_dedicated, (int)imp_dedicated,
+                       strip ? " (dropping importer's dedicated info)" : "");
+               fflush(stderr);
+            }
+            if (strip)
+               prev_ded->pNext = imp_ded->pNext;
          } else {
             if (winq_dbg_enabled())
                fprintf(stderr, "[blobdbg] alloc import: exporter not found for handle\n");
@@ -682,6 +713,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    const vkr_object_id dbg_id =
       vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   bool alloc_dedicated;
+   {
+      const VkMemoryDedicatedAllocateInfo *ded =
+         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+      alloc_dedicated = ded && (ded->image || ded->buffer);
+   }
    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
    if (winq_dbg_enabled())
       fprintf(stderr,
@@ -718,6 +755,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    }
 
    mem->device = dev;
+   mem->dedicated = alloc_dedicated;
    mem->might_export = might_export;
    mem->property_flags = property_flags;
    mem->valid_fd_types = valid_fd_types;
@@ -788,7 +826,7 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
    int exp_found = 0;
    if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF || res->fd_type == VIRGL_RESOURCE_FD_OPAQUE)
       exp_found = vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd),
-                                          dev->physical_device, &exp_type, &exp_size);
+                                          dev->physical_device, &exp_type, &exp_size, NULL);
    if (exp_found < 0) {
       /* Exported on another GPU. Answering with the exporter's memory type
        * index would point the guest at an unrelated (or missing) type here.
