@@ -460,6 +460,24 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
    ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = host_ext_count;
 
+   /* WINQ [devdbg]: what each guest device enables on the host. */
+   if (winq_dbg_enabled()) {
+      fprintf(stderr, "[devdbg] ctx %u device \"%s\": %u extensions:", ctx->ctx_id,
+              physical_dev->properties.deviceName, host_ext_count);
+      for (uint32_t i = 0; i < host_ext_count; i++)
+         fprintf(stderr, " %s", exts[i]);
+      fprintf(stderr, "\n[devdbg]   next:");
+      for (const VkBaseInStructure *p = args->pCreateInfo->pNext; p; p = p->pNext)
+         fprintf(stderr, " %d", (int)p->sType);
+      const VkPhysicalDeviceFeatures *f = args->pCreateInfo->pEnabledFeatures;
+      const VkPhysicalDeviceFeatures2 *f2 = vkr_find_struct(
+         args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+      if (!f && f2)
+         f = &f2->features;
+      fprintf(stderr, " | robustBufferAccess %d\n", f ? (int)f->robustBufferAccess : -1);
+      fflush(stderr);
+   }
+
    /* Ensure all queue families are requested on the host device.
     *
     * The guest may create a device with only a subset of queue families

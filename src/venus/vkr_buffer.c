@@ -7,6 +7,7 @@
 
 #include "vkr_buffer_gen.h"
 #include "vkr_physical_device.h"
+#include "vkr_device_memory.h"
 
 static VkExternalMemoryHandleTypeFlags
 vkr_buffer_get_host_external_handle_types(struct vkr_device *dev)
@@ -99,7 +100,11 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
                                            &external_info_storage);
    ((struct vn_command_vkCreateBuffer *)args)->pCreateInfo = create_info;
 
-   vkr_buffer_create_and_add(dispatch->data, args);
+   struct vkr_buffer *buf = vkr_buffer_create_and_add(dispatch->data, args);
+   if (buf) {
+      buf->winq_size = create_info->size;
+      buf->winq_usage = create_info->usage;
+   }
 }
 
 static void
@@ -140,6 +145,13 @@ vkr_dispatch_vkBindBufferMemory(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   {
+      struct vkr_buffer *buf = vkr_buffer_from_handle(args->buffer);
+      if (buf) {
+         buf->winq_mem = vkr_device_memory_from_handle(args->memory);
+         buf->winq_offset = args->memoryOffset;
+      }
+   }
    vn_replace_vkBindBufferMemory_args_handle(args);
    args->ret =
       vk->BindBufferMemory(args->device, args->buffer, args->memory, args->memoryOffset);
@@ -152,6 +164,13 @@ vkr_dispatch_vkBindBufferMemory2(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
+      struct vkr_buffer *buf = vkr_buffer_from_handle(args->pBindInfos[i].buffer);
+      if (buf) {
+         buf->winq_mem = vkr_device_memory_from_handle(args->pBindInfos[i].memory);
+         buf->winq_offset = args->pBindInfos[i].memoryOffset;
+      }
+   }
    vn_replace_vkBindBufferMemory2_args_handle(args);
    args->ret = vk->BindBufferMemory2(args->device, args->bindInfoCount, args->pBindInfos);
 }

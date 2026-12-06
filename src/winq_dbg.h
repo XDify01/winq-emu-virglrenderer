@@ -143,6 +143,8 @@ winq_skip_mode(void)
          mode = 1;
       else if (e && !strcmp(e, "rp"))
          mode = 2;
+      else if (e && !strcmp(e, "desc"))
+         mode = 3;
    }
    return mode;
 }

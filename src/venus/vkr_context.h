@@ -57,6 +57,8 @@ struct vkr_context {
    uint16_t winq_trace[WINQ_TRACE_LEN];
    uint32_t winq_trace_pos;
    bool winq_trace_dumped;
+   /* WINQ: context created a classic VkRenderPass (vkcube); [drawdbg] */
+   bool winq_classic_rp;
    bool validate_fatal;
 
    /* true if ENABLE_RENDER_SERVER_WORKER_THREAD is defined */

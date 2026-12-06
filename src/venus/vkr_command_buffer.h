@@ -24,6 +24,8 @@ struct vkr_command_buffer {
 
    /* WINQ_SKIP=rp: inside a render pass being dropped */
    bool winq_skip_rp;
+   /* inside a 500x500 render pass (vkcube's), for [drawdbg] and WINQ_SKIP=desc */
+   bool winq_in_cube_rp;
 };
 VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
 

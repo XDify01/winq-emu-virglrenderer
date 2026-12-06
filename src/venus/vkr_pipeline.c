@@ -16,11 +16,35 @@ static void
 winq_pipe_edit(struct vn_command_vkCreateGraphicsPipelines *args)
 {
    const unsigned flags = winq_pipe_flags();
-   if (!flags || !args->pCreateInfos)
+   if ((!flags && !winq_dbg_enabled()) || !args->pCreateInfos)
       return;
    for (uint32_t i = 0; i < args->createInfoCount; i++) {
       VkGraphicsPipelineCreateInfo *info = (VkGraphicsPipelineCreateInfo *)&args->pCreateInfos[i];
       if (info->renderPass == VK_NULL_HANDLE)
+         continue;
+      if (winq_dbg_enabled()) {
+         char chain[256];
+         int n = snprintf(chain, sizeof(chain), "next");
+         for (const VkBaseInStructure *p = info->pNext; p && n < 200; p = p->pNext)
+            n += snprintf(chain + n, sizeof(chain) - n, " %d", (int)p->sType);
+         const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
+         fprintf(stderr,
+                 "[drawdbg] pipeline flags 0x%x stages %u layout %p subpass %u %s | vertex "
+                 "bindings %u attribs %u | dynamic %u | tess %d\n",
+                 info->flags, info->stageCount, (void *)info->layout, info->subpass, chain,
+                 vi ? vi->vertexBindingDescriptionCount : 0,
+                 vi ? vi->vertexAttributeDescriptionCount : 0,
+                 info->pDynamicState ? info->pDynamicState->dynamicStateCount : 0,
+                 info->pTessellationState != NULL);
+         for (uint32_t j = 0; j < info->stageCount; j++)
+            fprintf(stderr, "[drawdbg]   stage 0x%x flags 0x%x entry %s next %d spec %d\n",
+                    info->pStages[j].stage, info->pStages[j].flags,
+                    info->pStages[j].pName ? info->pStages[j].pName : "?",
+                    info->pStages[j].pNext ? (int)((const VkBaseInStructure *)info->pStages[j].pNext)->sType : 0,
+                    info->pStages[j].pSpecializationInfo != NULL);
+         fflush(stderr);
+      }
+      if (!flags)
          continue;
       if ((flags & WINQ_PIPE_DISCARD) && info->pRasterizationState)
          ((VkPipelineRasterizationStateCreateInfo *)info->pRasterizationState)

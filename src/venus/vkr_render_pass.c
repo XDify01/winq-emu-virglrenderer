@@ -6,11 +6,13 @@
 #include "vkr_render_pass.h"
 
 #include "vkr_render_pass_gen.h"
+#include "vkr_context.h"
 
 static void
 vkr_dispatch_vkCreateRenderPass(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCreateRenderPass *args)
 {
+   ((struct vkr_context *)dispatch->data)->winq_classic_rp = true;
    vkr_render_pass_create_and_add(dispatch->data, args);
 }
 

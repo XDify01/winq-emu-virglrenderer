@@ -8,8 +8,16 @@
 
 #include "vkr_common.h"
 
+struct vkr_device_memory;
+
 struct vkr_buffer {
    struct vkr_object base;
+
+   /* WINQ: create params and memory binding, for [drawdbg] */
+   VkDeviceSize winq_size;
+   VkBufferUsageFlags winq_usage;
+   struct vkr_device_memory *winq_mem;
+   VkDeviceSize winq_offset;
 };
 VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
 

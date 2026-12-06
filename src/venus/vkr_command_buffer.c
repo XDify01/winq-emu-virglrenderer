@@ -7,6 +7,7 @@
 
 #include "vkr_command_buffer_gen.h"
 #include "vkr_physical_device.h"
+#include "vkr_context.h"
 #include "winq_dbg.h"
 #include <stdio.h>
 
@@ -47,11 +48,26 @@ winq_skip_in_rp(VkCommandBuffer handle)
 static bool
 winq_skip_begin_rp(VkCommandBuffer handle, const VkRenderPassBeginInfo *info)
 {
-   if (winq_skip_mode() != 2 || !info)
+   if (!info)
       return false;
    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
-   cmd->winq_skip_rp = info->renderArea.extent.width == 500 &&
-                       info->renderArea.extent.height == 500;
+   cmd->winq_in_cube_rp = info->renderArea.extent.width == 500 &&
+                          info->renderArea.extent.height == 500;
+   if (cmd->winq_in_cube_rp && winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 6) {
+         lines++;
+         fprintf(stderr,
+                 "[drawdbg] begin render pass %p framebuffer %p area %ux%u clears %u\n",
+                 (void *)info->renderPass, (void *)info->framebuffer,
+                 info->renderArea.extent.width, info->renderArea.extent.height,
+                 info->clearValueCount);
+         fflush(stderr);
+      }
+   }
+   if (winq_skip_mode() != 2)
+      return false;
+   cmd->winq_skip_rp = cmd->winq_in_cube_rp;
    if (cmd->winq_skip_rp)
       winq_skip_log("render pass 500x500");
    return cmd->winq_skip_rp;
@@ -60,9 +76,10 @@ winq_skip_begin_rp(VkCommandBuffer handle, const VkRenderPassBeginInfo *info)
 static bool
 winq_skip_end_rp(VkCommandBuffer handle)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
+   cmd->winq_in_cube_rp = false;
    if (winq_skip_mode() != 2)
       return false;
-   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
    const bool skip = cmd->winq_skip_rp;
    cmd->winq_skip_rp = false;
    return skip;
@@ -84,6 +101,12 @@ static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCreateCommandPool *args)
 {
+   if (winq_dbg_enabled() && ((struct vkr_context *)dispatch->data)->winq_classic_rp) {
+      fprintf(stderr, "[drawdbg] ctx %u command pool family %u flags 0x%x\n",
+              ((struct vkr_context *)dispatch->data)->ctx_id,
+              args->pCreateInfo->queueFamilyIndex, args->pCreateInfo->flags);
+      fflush(stderr);
+   }
    struct vkr_command_pool *pool = vkr_command_pool_create_and_add(dispatch->data, args);
    if (!pool)
       return;
@@ -204,6 +227,16 @@ static void
 vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdBindPipeline *args)
 {
+   if (winq_dbg_enabled() &&
+       vkr_command_buffer_from_handle(args->commandBuffer)->winq_in_cube_rp) {
+      static int lines;
+      if (lines < 6) {
+         lines++;
+         fprintf(stderr, "[drawdbg] bind pipeline point %d pipeline %p\n",
+                 (int)args->pipelineBindPoint, (void *)args->pipeline);
+         fflush(stderr);
+      }
+   }
    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
 }
 
@@ -277,6 +310,26 @@ static void
 vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdBindDescriptorSets *args)
 {
+   if (vkr_command_buffer_from_handle(args->commandBuffer)->winq_in_cube_rp) {
+      if (winq_dbg_enabled()) {
+         static int lines;
+         if (lines < 6) {
+            lines++;
+            fprintf(stderr,
+                    "[drawdbg] bind descriptor sets point %d layout %p first %u count %u "
+                    "set0 %p dynamic %u\n",
+                    (int)args->pipelineBindPoint, (void *)args->layout, args->firstSet,
+                    args->descriptorSetCount,
+                    args->descriptorSetCount ? (void *)args->pDescriptorSets[0] : NULL,
+                    args->dynamicOffsetCount);
+            fflush(stderr);
+         }
+      }
+      if (winq_skip_mode() == 3) {
+         winq_skip_log("bind descriptor sets in 500x500 render pass");
+         return;
+      }
+   }
    VKR_CMD_CALL(CmdBindDescriptorSets, args, args->pipelineBindPoint, args->layout,
                 args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
                 args->dynamicOffsetCount, args->pDynamicOffsets);
