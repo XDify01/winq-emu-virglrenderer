@@ -113,6 +113,10 @@ struct vrend_resource {
    uint64_t winq_src_seq, winq_probe_seq;
    uint32_t winq_probe_count, winq_res_id;
    bool winq_src_err_logged;
+   /* cross-GPU: CPU view of the exporting device's memory */
+   void *winq_cpu_view;
+   const uint8_t *winq_cpu_ptr;
+   uint64_t winq_cpu_size;
 #endif
 
    uint64_t size;

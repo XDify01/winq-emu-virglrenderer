@@ -53,6 +53,7 @@
 #include "vrend_blitter.h"
 #include "vrend_debug.h"
 #include "winq_dbg.h"
+#include "vkr_allocator.h"
 
 #ifdef _WIN32
 uint64_t vrend_winq_batch_seq;
@@ -8978,6 +8979,8 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
       glDeleteBuffers(1, &res->winq_src_buf);
    if (res->winq_src_memobj)
       glDeleteMemoryObjectsEXT(1, &res->winq_src_memobj);
+   if (res->winq_cpu_view)
+      vkr_allocator_cpu_view_destroy(res->winq_cpu_view);
 #endif
 
 #ifdef ENABLE_GBM
@@ -13666,9 +13669,122 @@ static void winq_src_refresh(struct vrend_resource *gr)
    winq_probe(gr, "copy");
 }
 
+/* Cross-GPU: refresh the CPU view on the exporting device and upload it. */
+static void winq_cpu_refresh(struct vrend_resource *gr)
+{
+   if (gr->winq_src_seq == vrend_winq_batch_seq)
+      return;
+   gr->winq_src_seq = vrend_winq_batch_seq;
+
+   if (vkr_allocator_cpu_view_refresh(gr->winq_cpu_view)) {
+      if (!gr->winq_src_err_logged) {
+         gr->winq_src_err_logged = true;
+         virgl_error("%s: readback of res %u from the other GPU failed\n", __func__,
+                     gr->winq_res_id);
+      }
+      return;
+   }
+
+   const uint32_t bpp = util_format_get_blocksize(gr->base.format);
+   GLint unpack_buf, row_len, align, skip_rows, skip_px;
+   glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buf);
+   glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+   glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+   glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+   glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_px);
+
+   winq_gl_drain_errors();
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+   glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(gr->winq_src_stride / bpp));
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+   glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+   glTextureSubImage2D(gr->gl_id, 0, 0, 0, gr->base.width0, gr->base.height0,
+                       tex_conv_table[gr->base.format].glformat,
+                       tex_conv_table[gr->base.format].gltype,
+                       gr->winq_cpu_ptr + gr->winq_src_offset);
+   GLenum err = winq_gl_drain_errors();
+
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buf);
+   glPixelStorei(GL_UNPACK_ROW_LENGTH, row_len);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+   glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
+   glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_px);
+
+   if (err != GL_NO_ERROR && !gr->winq_src_err_logged) {
+      gr->winq_src_err_logged = true;
+      virgl_error("%s: upload of res %u from the other GPU failed: gl error 0x%x\n",
+                  __func__, gr->winq_res_id, err);
+   }
+   winq_probe(gr, "cpu");
+}
+
+/* Is the resource's memory from a different GPU than the GL context's?
+ * Compares the exporting Vulkan device UUID with GL's device UUID. */
+static bool winq_cross_device(const struct virgl_resource *res)
+{
+   static uint8_t gl_uuid[GL_UUID_SIZE_EXT];
+   static int have = -1;
+   static const uint8_t zero[16];
+
+   if (have < 0) {
+      GLint n = 0;
+      winq_gl_drain_errors();
+      glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &n);
+      if (n > 0)
+         glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, gl_uuid);
+      have = n > 0 && winq_gl_drain_errors() == GL_NO_ERROR;
+      if (winq_import_dbg())
+         fprintf(stderr, "[importdbg] GL device uuid %s\n", have ? "read" : "unavailable");
+   }
+   if (!have || !memcmp(res->vulkan_info.device_uuid, zero, sizeof(zero)))
+      return false;
+   return memcmp(gl_uuid, res->vulkan_info.device_uuid, sizeof(zero)) != 0;
+}
+
+/* Cross-GPU path: plain texture, filled from a CPU view of the memory. */
+static void winq_cpu_import(struct vrend_resource *gr, struct virgl_resource *res,
+                            uint32_t stride, uint32_t offset, GLenum internalformat,
+                            GLsizei width, GLsizei height)
+{
+   const uint32_t bpp = util_format_get_blocksize(gr->base.format);
+   const uint32_t row = (uint32_t)width * bpp;
+   void *ptr = NULL;
+   uint64_t size = 0;
+
+   winq_plain_texture(gr, internalformat, width, height);
+   winq_gl_drain_errors();
+
+   if (!stride)
+      stride = row;
+   gr->winq_cpu_view = vkr_allocator_cpu_view_create(res, &ptr, &size);
+   if (gr->winq_cpu_view &&
+       (!bpp || stride < row || stride % bpp ||
+        (uint64_t)offset + (uint64_t)stride * (height - 1) + row > size)) {
+      vkr_allocator_cpu_view_destroy(gr->winq_cpu_view);
+      gr->winq_cpu_view = NULL;
+   }
+   if (winq_import_dbg())
+      fprintf(stderr, "[importdbg] res %u: other GPU, %s (stride %u offset %u size %llu)\n",
+              gr->winq_res_id, gr->winq_cpu_view ? "using CPU copy" : "CPU view failed",
+              stride, offset, (unsigned long long)size);
+   if (!gr->winq_cpu_view) {
+      virgl_error("%s: can't read res %u from the other GPU; the guest gets a blank "
+                  "texture instead\n", __func__, gr->winq_res_id);
+      return;
+   }
+   gr->winq_cpu_ptr = ptr;
+   gr->winq_cpu_size = size;
+   gr->winq_src_stride = stride;
+   gr->winq_src_offset = offset;
+   gr->winq_src_seq = vrend_winq_batch_seq - 1;
+}
+
 static void winq_imported_before_use(struct vrend_resource *res)
 {
-   if (res->winq_src_buf)
+   if (res->winq_cpu_view)
+      winq_cpu_refresh(res);
+   else if (res->winq_src_buf)
       winq_src_refresh(res);
    else if (has_bit(res->storage_bits, VREND_STORAGE_GL_MEMOBJ))
       winq_probe(res, "direct");
@@ -13911,6 +14027,20 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
             return EINVAL;
          }
 
+         /* Memory from another GPU (e.g. Venus on the iGPU, GL on the
+          * dGPU): the handle imports without error but reads as zeros.
+          * Read it on its own device and upload from the CPU instead. */
+         if (winq_cross_device(res)) {
+            if (fd >= 0)
+               os_close_fd(fd);
+            gr->target = tgsitargettogltarget(gr->base.target, gr->base.nr_samples);
+            gr->winq_res_id = res_id;
+            gr->storage_bits |= VREND_STORAGE_GL_TEXTURE;
+            winq_cpu_import(gr, res, args->plane_strides[0], args->plane_offsets[0],
+                            internalformat, (GLsizei)args->width, (GLsizei)args->height);
+            goto winq_import_done;
+         }
+
          handle = os_get_win32_handle_from_fd(fd);
          if (handle == INVALID_HANDLE_VALUE) {
             if (fd >= 0) os_close_fd(fd);
@@ -14008,6 +14138,9 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
          }
 #endif
       }
+#ifdef _WIN32
+winq_import_done:
+#endif
       res->pipe_resource = &gr->base;
    }
 

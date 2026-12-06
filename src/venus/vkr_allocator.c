@@ -131,6 +131,9 @@ static struct vkr_allocator {
    uint32_t device_count;
 
    struct list_head memories;
+   /* WINQ: views made by vkr_allocator_cpu_view_create, kept apart so the
+    * res_id lookups of map/unmap never find them */
+   struct list_head cpu_views;
    struct vulkan_library vulkan_library;
 } vkr_allocator;
 
@@ -282,6 +285,8 @@ vkr_allocator_fini(void)
       return;
 
    list_for_each_entry_safe (struct vkr_opaque_fd_mem_info, mem_info, &vkr_allocator.memories, head)
+      vkr_allocator_free_memory(mem_info);
+   list_for_each_entry_safe (struct vkr_opaque_fd_mem_info, mem_info, &vkr_allocator.cpu_views, head)
       vkr_allocator_free_memory(mem_info);
 
    for (uint32_t i = 0; i < vkr_allocator.device_count; i++) {
@@ -448,6 +453,7 @@ vkr_allocator_init(void)
    }
 
    list_inithead(&vkr_allocator.memories);
+   list_inithead(&vkr_allocator.cpu_views);
 
    return 0;
 
@@ -690,4 +696,74 @@ vkr_allocator_resource_readback(struct virgl_resource *res)
    (void)res;
    return 0;
 #endif
+}
+
+void *
+vkr_allocator_cpu_view_create(struct virgl_resource *res, void **map, uint64_t *out_size)
+{
+   if (!vkr_allocator_initialized) {
+      if (vkr_allocator_init())
+         return NULL;
+      vkr_allocator_initialized = true;
+   }
+
+   struct vkr_opaque_fd_mem_info *mem_info = vkr_allocator_allocate_memory(res);
+   if (!mem_info)
+      return NULL;
+   list_del(&mem_info->head);
+   list_addtail(&mem_info->head, &vkr_allocator.cpu_views);
+
+   void *ptr = NULL;
+#ifdef _WIN32
+   if (mem_info->shadow) {
+      if (vkr_allocator_shadow_setup(mem_info, &ptr)) {
+         vkr_allocator_free_memory(mem_info);
+         return NULL;
+      }
+   } else
+#endif
+   if (mem_info->vk->MapMemory(mem_info->device, mem_info->device_memory, 0,
+                               mem_info->size, 0, &ptr) != VK_SUCCESS) {
+      vkr_allocator_free_memory(mem_info);
+      return NULL;
+   }
+
+   if (winq_dbg_enabled())
+      fprintf(stderr, "[importdbg] cpu view res %u: size %llu shadow %d\n", res->res_id,
+              (unsigned long long)mem_info->size,
+#ifdef _WIN32
+              (int)mem_info->shadow
+#else
+              0
+#endif
+      );
+   *map = ptr;
+   *out_size = mem_info->size;
+   return mem_info;
+}
+
+int
+vkr_allocator_cpu_view_refresh(void *view)
+{
+   struct vkr_opaque_fd_mem_info *mem_info = view;
+   if (!vkr_allocator_initialized || !mem_info)
+      return -EINVAL;
+#ifdef _WIN32
+   if (mem_info->shadow)
+      return vkr_allocator_shadow_readback(mem_info);
+#endif
+   return 0;
+}
+
+void
+vkr_allocator_cpu_view_destroy(void *view)
+{
+   if (!vkr_allocator_initialized || !view)
+      return;
+   list_for_each_entry_safe (struct vkr_opaque_fd_mem_info, mem_info, &vkr_allocator.cpu_views, head) {
+      if (mem_info == view) {
+         vkr_allocator_free_memory(mem_info);
+         return;
+      }
+   }
 }
