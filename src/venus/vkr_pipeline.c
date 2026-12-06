@@ -92,15 +92,39 @@ winq_chain(char *buf, size_t n, const void *next)
       o += snprintf(buf + o, n - o, " %d", (int)p->sType);
 }
 
+static mtx_t winq_dyn_mutex;
+
+static void
+winq_dyn_seen_init(void)
+{
+   mtx_init(&winq_dyn_mutex, mtx_plain);
+}
+
 static bool
 winq_dyn_pipe_dump(const struct vkr_context *ctx,
                    const struct vn_command_vkCreateGraphicsPipelines *args)
 {
-   static int pipes;
+   /* per-context cap, so other apps' pipelines can't use up the log */
+   static struct { uint32_t ctx_id; int count; } seen[64];
+   static once_flag seen_once = ONCE_FLAG_INIT;
    bool dumped = false;
-   if (!winq_dbg_enabled() || !args->pCreateInfos || pipes >= 32)
+   if (!winq_dbg_enabled() || !args->pCreateInfos)
       return false;
-   for (uint32_t i = 0; i < args->createInfoCount && pipes < 32; i++) {
+   call_once(&seen_once, winq_dyn_seen_init);
+   int *pipes_p = NULL;
+   mtx_lock(&winq_dyn_mutex);
+   for (unsigned k = 0; k < 64; k++) {
+      if (seen[k].ctx_id == ctx->ctx_id || !seen[k].ctx_id) {
+         seen[k].ctx_id = ctx->ctx_id;
+         pipes_p = &seen[k].count;
+         break;
+      }
+   }
+   mtx_unlock(&winq_dyn_mutex);
+   if (!pipes_p || *pipes_p >= 8)
+      return false;
+   int pipes = *pipes_p;
+   for (uint32_t i = 0; i < args->createInfoCount && pipes < 8; i++) {
       const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
       /* skip graphics-pipeline-library parts (DXVK etc.); only whole
        * dynamic-rendering pipelines are of interest */
@@ -110,6 +134,7 @@ winq_dyn_pipe_dump(const struct vkr_context *ctx,
           (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR))
          continue;
       pipes++;
+      *pipes_p = pipes;
       dumped = true;
       char c[256];
       winq_chain(c, sizeof(c), info->pNext);
