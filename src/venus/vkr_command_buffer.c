@@ -8,6 +8,7 @@
 #include "vkr_command_buffer_gen.h"
 #include "vkr_physical_device.h"
 #include "vkr_context.h"
+#include "vkr_render_pass.h"
 #include "winq_dbg.h"
 #include <stdio.h>
 
@@ -207,6 +208,9 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
 
+#ifdef _WIN32
+   cmd->winq_pass.fb = NULL;
+#endif
    vn_replace_vkBeginCommandBuffer_args_handle(args);
    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
 }
@@ -701,6 +705,10 @@ vkr_dispatch_vkCmdBeginRenderPass(UNUSED struct vn_dispatch_context *dispatch,
 {
    if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
       return;
+#ifdef _WIN32
+   vkr_winq_shadow_begin(vkr_command_buffer_from_handle(args->commandBuffer),
+                         args->pRenderPassBegin);
+#endif
    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
 }
 
@@ -720,6 +728,9 @@ vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
    if (winq_skip_end_rp(args->commandBuffer))
       return;
    VKR_CMD_CALL(CmdEndRenderPass, args);
+#ifdef _WIN32
+   vkr_winq_shadow_end(vkr_command_buffer_from_handle(args->commandBuffer));
+#endif
 }
 
 static void
@@ -752,6 +763,10 @@ vkr_dispatch_vkCmdBeginRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
 {
    if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
       return;
+#ifdef _WIN32
+   vkr_winq_shadow_begin(vkr_command_buffer_from_handle(args->commandBuffer),
+                         args->pRenderPassBegin);
+#endif
    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
                 args->pSubpassBeginInfo);
 }
@@ -772,6 +787,9 @@ vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
    if (winq_skip_end_rp(args->commandBuffer))
       return;
    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
+#ifdef _WIN32
+   vkr_winq_shadow_end(vkr_command_buffer_from_handle(args->commandBuffer));
+#endif
 }
 
 static void

@@ -363,4 +363,27 @@ struct vkr_winq_image_params {
    uint32_t mips, layers, samples;
 };
 
+
+/* WINQ: image view create params, for the LINEAR colour shadow */
+struct vkr_winq_view_params {
+   bool valid;
+   VkImage image; /* host handle */
+   struct vkr_winq_image_params img;
+   VkImageViewType type;
+   VkFormat format;
+   VkComponentMapping components;
+   VkImageSubresourceRange range;
+};
+
+#define VKR_WINQ_MAX_SHADOW 8
+
+/* render pass state a command buffer keeps between begin and end */
+struct vkr_winq_shadow_pass {
+   struct vkr_framebuffer *fb;
+   VkRect2D area;
+   VkImageLayout initial[VKR_WINQ_MAX_SHADOW];
+   VkImageLayout final[VKR_WINQ_MAX_SHADOW];
+   bool store[VKR_WINQ_MAX_SHADOW];
+};
+
 #endif /* VKR_COMMON_H */

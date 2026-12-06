@@ -15,6 +15,7 @@
 #include "vkr_device_memory.h"
 #include "vkr_physical_device.h"
 #include "vkr_queue.h"
+#include "vkr_render_pass.h"
 #include "vkr_win32_shim.h"
 #include "winq_dbg.h"
 #include <stdio.h>
@@ -653,6 +654,9 @@ vkr_device_object_destroy(struct vkr_context *ctx,
          break;
       case VK_OBJECT_TYPE_FRAMEBUFFER:
          vk->DestroyFramebuffer(device, obj->handle.framebuffer, NULL);
+#ifdef _WIN32
+         vkr_framebuffer_winq_release(dev, (struct vkr_framebuffer *)obj);
+#endif
          break;
       case VK_OBJECT_TYPE_COMMAND_POOL:
          vk->DestroyCommandPool(device, obj->handle.command_pool, NULL);

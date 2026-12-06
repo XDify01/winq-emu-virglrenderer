@@ -552,7 +552,29 @@ static void
 vkr_dispatch_vkCreateImageView(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCreateImageView *args)
 {
+#ifdef _WIN32
+   /* keep the view params (guest handles still in args) for the LINEAR
+    * colour shadow in vkr_render_pass.c */
+   struct vkr_winq_view_params p = { 0 };
+   const VkImageViewCreateInfo *vi = args->pCreateInfo;
+   struct vkr_image *img = vi ? vkr_image_from_handle(vi->image) : NULL;
+   if (img && img->winq.valid) {
+      p = (struct vkr_winq_view_params){
+         .valid = true,
+         .image = img->base.handle.image,
+         .img = img->winq,
+         .type = vi->viewType,
+         .format = vi->format,
+         .components = vi->components,
+         .range = vi->subresourceRange,
+      };
+   }
+   struct vkr_image_view *view = vkr_image_view_create_and_add(dispatch->data, args);
+   if (view)
+      view->winq = p;
+#else
    vkr_image_view_create_and_add(dispatch->data, args);
+#endif
 }
 
 static void

@@ -195,4 +195,27 @@ winq_pipe_flags(void)
    return (unsigned)flags;
 }
 
+
+/* WINQ_LINEAR_SHADOW: NVIDIA faults when a render pass draws to a LINEAR
+ * colour attachment while a tiled depth attachment is bound (same hardware
+ * rule NVK works around).  The framebuffer gets a tiled shadow of each LINEAR
+ * colour attachment and the render pass copies to and from it.
+ * Default 1 (only render passes with depth); 0 off; "all" every render pass
+ * with a LINEAR colour attachment. */
+static inline int
+winq_linear_shadow_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *e = getenv("WINQ_LINEAR_SHADOW");
+      if (!e || !*e)
+         mode = 1;
+      else if (!strcmp(e, "all") || !strcmp(e, "2"))
+         mode = 2;
+      else
+         mode = *e != '0';
+   }
+   return mode;
+}
+
 #endif
