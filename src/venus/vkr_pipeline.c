@@ -8,6 +8,7 @@
 #include "vkr_pipeline_gen.h"
 #include "winq_dbg.h"
 #include <stdio.h>
+#include <string.h>
 
 /* WINQ_PIPE (see winq_dbg.h): change classic-render-pass graphics pipelines
  * to bisect which pipeline stage faults. The decoded create infos live in
@@ -249,7 +250,16 @@ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
       return;
    }
 
-   vkr_shader_module_create_and_add(dispatch->data, args);
+   struct vkr_shader_module *mod = vkr_shader_module_create_and_add(dispatch->data, args);
+   if (winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 256) {
+         lines++;
+         fprintf(stderr, "[dyndbg] ctx %u shader module %zu bytes -> %p ret %d\n", ctx->ctx_id,
+                 (size_t)args->pCreateInfo->codeSize, (void *)mod, (int)args->ret);
+         fflush(stderr);
+      }
+   }
 }
 
 static void
@@ -313,6 +323,39 @@ vkr_dispatch_vkMergePipelineCaches(UNUSED struct vn_dispatch_context *dispatch,
                                        args->pSrcCaches);
 }
 
+/* A whole graphics pipeline whose shader stage has no module, no inline
+ * VkShaderModuleCreateInfo and no module identifier is invalid, and the
+ * NVIDIA driver crashes the whole process on it. Fail the call instead. */
+static bool
+winq_pipeline_stages_valid(const struct vn_command_vkCreateGraphicsPipelines *args)
+{
+   for (uint32_t i = 0; args->pCreateInfos && i < args->createInfoCount; i++) {
+      const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
+      if (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)
+         continue;
+      for (uint32_t j = 0; info->pStages && j < info->stageCount; j++) {
+         const VkPipelineShaderStageCreateInfo *st = &info->pStages[j];
+         if (st->module != VK_NULL_HANDLE ||
+             vkr_find_struct(st->pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) ||
+             vkr_find_struct(
+                st->pNext,
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT))
+            continue;
+         static int lines;
+         if (lines < 20) {
+            lines++;
+            fprintf(stderr,
+                    "[pipedbg] pipeline %u stage 0x%x has no shader module; failing "
+                    "vkCreateGraphicsPipelines (guest app passed VK_NULL_HANDLE?)\n",
+                    i, st->stage);
+            fflush(stderr);
+         }
+         return false;
+      }
+   }
+   return true;
+}
+
 static void
 vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCreateGraphicsPipelines *args)
@@ -324,6 +367,11 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
 
    winq_pipe_edit(args);
    const bool dyn_dumped = winq_dyn_pipe_dump(ctx, args);
+   if (!winq_pipeline_stages_valid(args)) {
+      memset(args->pPipelines, 0, args->createInfoCount * sizeof(args->pPipelines[0]));
+      args->ret = VK_ERROR_INVALID_SHADER_NV;
+      return;
+   }
    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS) {
       if (dyn_dumped) {
          fprintf(stderr, "[dyndbg]   create failed (%d)\n", (int)args->ret);
