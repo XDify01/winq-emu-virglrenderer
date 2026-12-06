@@ -742,10 +742,30 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
          uint32_t exp_type;
          uint64_t exp_size;
          bool exp_dedicated = false;
-         const int exp_found =
+         int exp_found =
             vkr_win32_export_lookup(local_import_win32_info.handle, physical_dev, &exp_type,
                                     &exp_size, &exp_dedicated, exp_uuid, &exp_props,
                                     &exp_img);
+         /* WINQ_FORCE_MIRROR: take the CPU mirror path for same-GPU imports
+          * too. 1 = only imports the guest made dedicated on memory that was
+          * exported plain (Venera swapchain images); all = every import. */
+         if (exp_found > 0) {
+            const char *fm = getenv("WINQ_FORCE_MIRROR");
+            const bool fm_all = fm && !strcmp(fm, "all");
+            const bool fm_on = fm && *fm && *fm != '0';
+            const VkMemoryDedicatedAllocateInfo *ded = vkr_find_struct(
+               alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+            const bool imp_ded = ded && (ded->image || ded->buffer);
+            if (fm_all || (fm_on && imp_ded && !exp_dedicated)) {
+               exp_found = -1;
+               if (winq_dbg_enabled()) {
+                  fprintf(stderr, "[importdbg] venus: forcing CPU mirror for same-GPU import "
+                                  "type %u size %" PRIu64 "\n",
+                          exp_type, exp_size);
+                  fflush(stderr);
+               }
+            }
+         }
          if (exp_found < 0) {
             /* Exported on another GPU: the handle cannot be imported here.
              * The guest gets no reply to this call, so it must not fail.
