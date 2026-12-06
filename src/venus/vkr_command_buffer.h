@@ -21,6 +21,9 @@ struct vkr_command_buffer {
    struct vkr_object base;
 
    struct vkr_device *device;
+
+   /* WINQ_SKIP=rp: inside a render pass being dropped */
+   bool winq_skip_rp;
 };
 VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
 

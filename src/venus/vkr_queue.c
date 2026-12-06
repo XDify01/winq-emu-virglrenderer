@@ -826,6 +826,8 @@ vkr_dispatch_vkImportSemaphoreResourceMESA(
    const VkSemaphore semaphore = res_info->semaphore;
    if (!queue || !vkr_queue_submit_empty(queue, 0, NULL, NULL, 1, &semaphore, false))
       vkr_context_set_fatal(ctx);
+   else
+      winq_submit_sync(ctx, queue, "ImportSemaphoreResourceMESA");
 #else
    const VkImportSemaphoreFdInfoKHR import_info = {
       .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,

@@ -214,6 +214,42 @@ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
    vkr_image_destroy_and_remove(dispatch->data, args);
 }
 
+#ifdef _WIN32
+/* WINQ_DEPTH_DEVICE_ONLY: drop host-visible memory types from an OPTIMAL
+ * depth/stencil image's requirements, so it can't land in memory that
+ * vkAllocateMemory force-exports as OPAQUE_WIN32. */
+static void
+winq_depth_reqs(struct vkr_device *dev, const struct vkr_image *img, VkMemoryRequirements *reqs)
+{
+   if (!img || !reqs || !img->winq.valid || img->winq.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       !(img->winq.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+      return;
+   const VkPhysicalDeviceMemoryProperties *props = &dev->physical_device->memory_properties;
+   uint32_t hv = 0;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      if (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         hv |= 1u << i;
+   }
+   const uint32_t before = reqs->memoryTypeBits;
+   const bool mask = winq_depth_device_only_enabled() && (before & ~hv);
+   if (mask)
+      reqs->memoryTypeBits = before & ~hv;
+   if (winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 50) {
+         lines++;
+         fprintf(stderr,
+                 "[depthdbg] depth image %p %ux%u fmt %d types 0x%x (host-visible 0x%x) -> "
+                 "0x%x%s\n",
+                 (const void *)img, img->winq.extent.width, img->winq.extent.height,
+                 (int)img->winq.format, before, hv, reqs->memoryTypeBits,
+                 mask ? " masked" : "");
+         fflush(stderr);
+      }
+   }
+}
+#endif
+
 static void
 vkr_dispatch_vkGetImageMemoryRequirements(
    UNUSED struct vn_dispatch_context *dispatch,
@@ -222,8 +258,14 @@ vkr_dispatch_vkGetImageMemoryRequirements(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+#ifdef _WIN32
+   const struct vkr_image *img = vkr_image_from_handle(args->image);
+#endif
    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+#ifdef _WIN32
+   winq_depth_reqs(dev, img, args->pMemoryRequirements);
+#endif
 }
 
 static void
@@ -234,8 +276,14 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+#ifdef _WIN32
+   const struct vkr_image *img = vkr_image_from_handle(args->pInfo->image);
+#endif
    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+#ifdef _WIN32
+   winq_depth_reqs(dev, img, &args->pMemoryRequirements->memoryRequirements);
+#endif
 }
 
 static void
@@ -298,7 +346,10 @@ winq_bind_note(struct vkr_device *dev,
 
    vkr_device_memory_win32_note_bind(mem, &img->winq);
 
-   if (!img->winq.external && !mem->winq_imported && !mem->exported && !mem->winq_mirror)
+   const bool depth = img->winq.valid &&
+                      (img->winq.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+   if (!depth && !img->winq.external && !mem->winq_imported && !mem->exported &&
+       !mem->winq_mirror)
       return;
 
    static int lines;
@@ -328,9 +379,10 @@ winq_bind_note(struct vkr_device *dev,
 
    fprintf(stderr,
            "[binddbg] image %p %s | needs size %" PRIu64 " align %" PRIu64 " types 0x%x | mem "
-           "size %" PRIu64 " off %" PRIu64 " type %u %s%s%s%s | ret %d%s%s%s\n",
+           "size %" PRIu64 " off %" PRIu64 " type %u props 0x%x %s%s%s%s | ret %d%s%s%s\n",
            (const void *)img, mine, (uint64_t)reqs.size, (uint64_t)reqs.alignment, reqs.memoryTypeBits,
            (uint64_t)mem->allocation_size, (uint64_t)offset, mem->memory_type_index,
+           mem->property_flags,
            mem->winq_imported ? "imported" : "local", mem->exported ? " exported" : "",
            mem->winq_mirror ? " mirrored" : "", mem->dedicated ? " dedicated" : "", (int)ret,
            too_small ? " TOO-SMALL" : "", bad_type ? " BAD-TYPE" : "",

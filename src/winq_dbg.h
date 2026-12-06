@@ -125,4 +125,37 @@ winq_submit_dbg_enabled(void)
    return enabled;
 }
 
+
+/* WINQ_SKIP: bisect a device loss by dropping GPU work.
+ *   draw: drop vkCmdDraw/DrawIndexed of 36 vertices, 1 instance (vkcube's cube)
+ *   rp:   drop whole render passes whose render area is 500x500 (vkcube's window)
+ */
+static inline int
+winq_skip_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *e = getenv("WINQ_SKIP");
+      mode = 0;
+      if (e && !strcmp(e, "draw"))
+         mode = 1;
+      else if (e && !strcmp(e, "rp"))
+         mode = 2;
+   }
+   return mode;
+}
+
+/* WINQ_DEPTH_DEVICE_ONLY=1: keep OPTIMAL depth/stencil images off
+ * host-visible memory types (those get a forced OPAQUE_WIN32 export). */
+static inline bool
+winq_depth_device_only_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_DEPTH_DEVICE_ONLY");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
 #endif

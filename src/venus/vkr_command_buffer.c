@@ -24,6 +24,62 @@
       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
    } while (0)
 
+/* WINQ_SKIP (see winq_dbg.h) */
+static void
+winq_skip_log(const char *what)
+{
+   static int lines;
+   if (lines >= 20)
+      return;
+   lines++;
+   fprintf(stderr, "[skipdbg] dropped %s\n", what);
+   fflush(stderr);
+}
+
+static bool
+winq_skip_in_rp(VkCommandBuffer handle)
+{
+   if (winq_skip_mode() != 2)
+      return false;
+   return vkr_command_buffer_from_handle(handle)->winq_skip_rp;
+}
+
+static bool
+winq_skip_begin_rp(VkCommandBuffer handle, const VkRenderPassBeginInfo *info)
+{
+   if (winq_skip_mode() != 2 || !info)
+      return false;
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
+   cmd->winq_skip_rp = info->renderArea.extent.width == 500 &&
+                       info->renderArea.extent.height == 500;
+   if (cmd->winq_skip_rp)
+      winq_skip_log("render pass 500x500");
+   return cmd->winq_skip_rp;
+}
+
+static bool
+winq_skip_end_rp(VkCommandBuffer handle)
+{
+   if (winq_skip_mode() != 2)
+      return false;
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(handle);
+   const bool skip = cmd->winq_skip_rp;
+   cmd->winq_skip_rp = false;
+   return skip;
+}
+
+static bool
+winq_skip_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
+{
+   if (winq_skip_in_rp(handle))
+      return true;
+   if (winq_skip_mode() == 1 && count == 36 && instances == 1) {
+      winq_skip_log("draw of 36 vertices");
+      return true;
+   }
+   return false;
+}
+
 static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCreateCommandPool *args)
@@ -245,6 +301,8 @@ static void
 vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
                        struct vn_command_vkCmdDraw *args)
 {
+   if (winq_skip_draw(args->commandBuffer, args->vertexCount, args->instanceCount))
+      return;
    VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
                 args->firstInstance);
 }
@@ -253,6 +311,8 @@ static void
 vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdDrawIndexed *args)
 {
+   if (winq_skip_draw(args->commandBuffer, args->indexCount, args->instanceCount))
+      return;
    VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
                 args->firstIndex, args->vertexOffset, args->firstInstance);
 }
@@ -586,6 +646,8 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdBeginRenderPass *args)
 {
+   if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
+      return;
    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
 }
 
@@ -593,6 +655,8 @@ static void
 vkr_dispatch_vkCmdNextSubpass(UNUSED struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdNextSubpass *args)
 {
+   if (winq_skip_in_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdNextSubpass, args, args->contents);
 }
 
@@ -600,6 +664,8 @@ static void
 vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdEndRenderPass *args)
 {
+   if (winq_skip_end_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdEndRenderPass, args);
 }
 
@@ -631,6 +697,8 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdBeginRenderPass2 *args)
 {
+   if (winq_skip_begin_rp(args->commandBuffer, args->pRenderPassBegin))
+      return;
    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
                 args->pSubpassBeginInfo);
 }
@@ -639,6 +707,8 @@ static void
 vkr_dispatch_vkCmdNextSubpass2(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdNextSubpass2 *args)
 {
+   if (winq_skip_in_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdNextSubpass2, args, args->pSubpassBeginInfo, args->pSubpassEndInfo);
 }
 
@@ -646,6 +716,8 @@ static void
 vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdEndRenderPass2 *args)
 {
+   if (winq_skip_end_rp(args->commandBuffer))
+      return;
    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
 }
 
