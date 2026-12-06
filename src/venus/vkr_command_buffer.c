@@ -6,6 +6,9 @@
 #include "vkr_command_buffer.h"
 
 #include "vkr_command_buffer_gen.h"
+#include "vkr_physical_device.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
@@ -440,10 +443,92 @@ vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
                 args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
 }
 
+/* WINQ: log image barriers that transfer queue family ownership (incl.
+ * EXTERNAL / FOREIGN_EXT) or touch PRESENT layouts, and with
+ * WINQ_FOREIGN_TO_EXTERNAL=1 rewrite FOREIGN_EXT to EXTERNAL.
+ */
+static bool
+winq_foreign_to_external(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_FOREIGN_TO_EXTERNAL");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
+static const char *
+winq_qf_name(uint32_t qf, char *buf, size_t n)
+{
+   if (qf == VK_QUEUE_FAMILY_IGNORED)
+      return "IGNORED";
+   if (qf == VK_QUEUE_FAMILY_EXTERNAL)
+      return "EXTERNAL";
+   if (qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return "FOREIGN";
+   snprintf(buf, n, "%u", qf);
+   return buf;
+}
+
+static void
+winq_barrier_check(struct vkr_command_buffer *cmd,
+                   const char *what,
+                   uint32_t *src_qf,
+                   uint32_t *dst_qf,
+                   VkImageLayout old_layout,
+                   VkImageLayout new_layout,
+                   const void *image)
+{
+   const bool foreign =
+      *src_qf == VK_QUEUE_FAMILY_FOREIGN_EXT || *dst_qf == VK_QUEUE_FAMILY_FOREIGN_EXT;
+   const bool transfer = *src_qf != *dst_qf;
+   const bool present = old_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+                        new_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+                        old_layout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR ||
+                        new_layout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR;
+   if (!transfer && !present)
+      return;
+
+   if (winq_dbg_enabled()) {
+      static int lines;
+      if (lines < 200) {
+         lines++;
+         char a[16], b[16];
+         fprintf(stderr,
+                 "[barrierdbg] %s gpu \"%s\" image %p qf %s -> %s layout %d -> %d%s\n", what,
+                 cmd->device->physical_device->properties.deviceName, image,
+                 winq_qf_name(*src_qf, a, sizeof(a)), winq_qf_name(*dst_qf, b, sizeof(b)),
+                 (int)old_layout, (int)new_layout,
+                 foreign && winq_foreign_to_external() ? " (FOREIGN->EXTERNAL)" : "");
+         fflush(stderr);
+      }
+   }
+
+   if (foreign && winq_foreign_to_external()) {
+      if (*src_qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+         *src_qf = VK_QUEUE_FAMILY_EXTERNAL;
+      if (*dst_qf == VK_QUEUE_FAMILY_FOREIGN_EXT)
+         *dst_qf = VK_QUEUE_FAMILY_EXTERNAL;
+   }
+}
+
 static void
 vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdPipelineBarrier *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   for (uint32_t i = 0; i < args->imageMemoryBarrierCount; i++) {
+      VkImageMemoryBarrier *b = (VkImageMemoryBarrier *)&args->pImageMemoryBarriers[i];
+      winq_barrier_check(cmd, "barrier", &b->srcQueueFamilyIndex, &b->dstQueueFamilyIndex,
+                         b->oldLayout, b->newLayout, (const void *)b->image);
+   }
+   for (uint32_t i = 0; i < args->bufferMemoryBarrierCount; i++) {
+      VkBufferMemoryBarrier *b = (VkBufferMemoryBarrier *)&args->pBufferMemoryBarriers[i];
+      winq_barrier_check(cmd, "buffer barrier", &b->srcQueueFamilyIndex,
+                         &b->dstQueueFamilyIndex, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_UNDEFINED, (const void *)b->buffer);
+   }
    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
@@ -811,6 +896,19 @@ static void
 vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
                                    struct vn_command_vkCmdPipelineBarrier2 *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   const VkDependencyInfo *dep = args->pDependencyInfo;
+   for (uint32_t i = 0; dep && i < dep->imageMemoryBarrierCount; i++) {
+      VkImageMemoryBarrier2 *b = (VkImageMemoryBarrier2 *)&dep->pImageMemoryBarriers[i];
+      winq_barrier_check(cmd, "barrier2", &b->srcQueueFamilyIndex, &b->dstQueueFamilyIndex,
+                         b->oldLayout, b->newLayout, (const void *)b->image);
+   }
+   for (uint32_t i = 0; dep && i < dep->bufferMemoryBarrierCount; i++) {
+      VkBufferMemoryBarrier2 *b = (VkBufferMemoryBarrier2 *)&dep->pBufferMemoryBarriers[i];
+      winq_barrier_check(cmd, "buffer barrier2", &b->srcQueueFamilyIndex,
+                         &b->dstQueueFamilyIndex, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_UNDEFINED, (const void *)b->buffer);
+   }
    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
 }
 

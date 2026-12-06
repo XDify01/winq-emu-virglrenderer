@@ -16,6 +16,8 @@
 #include "vkr_physical_device.h"
 #include "vkr_queue.h"
 #include "vkr_win32_shim.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 static bool
 vkr_device_has_extension(const char *const *exts, uint32_t count, const char *name)
@@ -367,7 +369,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    /* append extensions for our own use */
    const char **exts = NULL;
    uint32_t guest_ext_count = args->pCreateInfo->enabledExtensionCount;
-   uint32_t ext_count = guest_ext_count + 6;
+   uint32_t ext_count = guest_ext_count + 7;
    exts = malloc(sizeof(*exts) * ext_count);
    if (!exts) {
       args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -412,6 +414,47 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    } else if (physical_dev->KHR_external_semaphore_fd) {
       if (!vkr_device_has_extension(exts, host_ext_count, "VK_KHR_external_semaphore_fd"))
          exts[host_ext_count++] = "VK_KHR_external_semaphore_fd";
+   }
+
+   /* WINQ: with WINQ_VIRGL_DEBUG, enable VK_EXT_device_fault when the host
+    * has it, so a lost device can say why (vkr_device_winq_report_fault). */
+   VkPhysicalDeviceFaultFeaturesEXT winq_fault_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
+   };
+   bool winq_fault = false;
+   if (winq_dbg_enabled() &&
+       !vkr_find_struct(args->pCreateInfo->pNext,
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT) &&
+       !vkr_device_has_extension(exts, host_ext_count, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+      uint32_t n = 0;
+      VkExtensionProperties *props = NULL;
+      if (vk->EnumerateDeviceExtensionProperties(physical_dev->base.handle.physical_device,
+                                                 NULL, &n, NULL) == VK_SUCCESS &&
+          (props = calloc(n, sizeof(*props))) &&
+          vk->EnumerateDeviceExtensionProperties(physical_dev->base.handle.physical_device,
+                                                 NULL, &n, props) == VK_SUCCESS) {
+         for (uint32_t i = 0; i < n; i++) {
+            if (!strcmp(props[i].extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+               VkPhysicalDeviceFeatures2 f2 = {
+                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                  .pNext = &winq_fault_features,
+               };
+               vk->GetPhysicalDeviceFeatures2(physical_dev->base.handle.physical_device, &f2);
+               winq_fault = winq_fault_features.deviceFault;
+               break;
+            }
+         }
+      }
+      free(props);
+      if (winq_fault) {
+         exts[host_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
+         winq_fault_features.deviceFaultVendorBinary = VK_FALSE;
+         winq_fault_features.pNext = (void *)args->pCreateInfo->pNext;
+         ((VkDeviceCreateInfo *)args->pCreateInfo)->pNext = &winq_fault_features;
+      }
+      fprintf(stderr, "[lostdbg] device \"%s\": VK_EXT_device_fault %s\n",
+              physical_dev->properties.deviceName, winq_fault ? "enabled" : "not available");
+      fflush(stderr);
    }
 
    ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
@@ -490,6 +533,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    }
 
    dev->physical_device = physical_dev;
+   if (winq_fault)
+      dev->winq_get_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vk->GetDeviceProcAddr(
+         dev->base.handle.device, "vkGetDeviceFaultInfoEXT");
 
    vkr_device_init_proc_table(dev, physical_dev->api_version,
                               args->pCreateInfo->ppEnabledExtensionNames,
@@ -756,4 +802,63 @@ vkr_context_init_device_dispatch(struct vkr_context *ctx)
    dispatch->dispatch_vkDeviceWaitIdle = vkr_dispatch_vkDeviceWaitIdle;
    dispatch->dispatch_vkGetCalibratedTimestampsKHR =
       vkr_dispatch_vkGetCalibratedTimestampsKHR;
+}
+
+void
+vkr_device_winq_report_fault(struct vkr_device *dev)
+{
+   if (!dev || dev->winq_fault_reported || !winq_dbg_enabled())
+      return;
+   dev->winq_fault_reported = true;
+
+   const char *gpu = dev->physical_device->properties.deviceName;
+   if (!dev->winq_get_fault_info) {
+      fprintf(stderr, "[lostdbg] fault info: not available on \"%s\"\n", gpu);
+      fflush(stderr);
+      return;
+   }
+
+   VkDeviceFaultCountsEXT counts = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+   VkResult r = dev->winq_get_fault_info(dev->base.handle.device, &counts, NULL);
+   if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+      fprintf(stderr, "[lostdbg] fault info: query failed %d\n", r);
+      fflush(stderr);
+      return;
+   }
+
+   VkDeviceFaultAddressInfoEXT *addrs =
+      counts.addressInfoCount ? calloc(counts.addressInfoCount, sizeof(*addrs)) : NULL;
+   VkDeviceFaultVendorInfoEXT *vendors =
+      counts.vendorInfoCount ? calloc(counts.vendorInfoCount, sizeof(*vendors)) : NULL;
+   counts.vendorBinarySize = 0;
+   VkDeviceFaultInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT,
+      .pAddressInfos = addrs,
+      .pVendorInfos = vendors,
+   };
+   if (!addrs)
+      counts.addressInfoCount = 0;
+   if (!vendors)
+      counts.vendorInfoCount = 0;
+   r = dev->winq_get_fault_info(dev->base.handle.device, &counts, &info);
+
+   static const char *const types[] = {
+      "none", "read-invalid", "write-invalid", "execute-invalid",
+      "ip-unknown", "ip-invalid", "ip-fault",
+   };
+   fprintf(stderr, "[lostdbg] fault on \"%s\" (ret %d): %s\n", gpu, r, info.description);
+   for (uint32_t i = 0; i < counts.addressInfoCount; i++) {
+      const uint32_t t = addrs[i].addressType;
+      fprintf(stderr, "[lostdbg]   address %s 0x%016llx (precision 0x%llx)\n",
+              t < 7 ? types[t] : "?", (unsigned long long)addrs[i].reportedAddress,
+              (unsigned long long)addrs[i].addressPrecision);
+   }
+   for (uint32_t i = 0; i < counts.vendorInfoCount; i++) {
+      fprintf(stderr, "[lostdbg]   vendor: %s code 0x%llx data 0x%llx\n",
+              vendors[i].description, (unsigned long long)vendors[i].vendorFaultCode,
+              (unsigned long long)vendors[i].vendorFaultData);
+   }
+   fflush(stderr);
+   free(addrs);
+   free(vendors);
 }

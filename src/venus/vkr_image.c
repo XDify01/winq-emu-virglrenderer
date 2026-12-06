@@ -289,9 +289,9 @@ winq_bind_note(struct vkr_device *dev,
    winq_fmt_params(theirs, sizeof(theirs), e);
 
    fprintf(stderr,
-           "[binddbg] image %s | needs size %" PRIu64 " align %" PRIu64 " types 0x%x | mem "
+           "[binddbg] image %p %s | needs size %" PRIu64 " align %" PRIu64 " types 0x%x | mem "
            "size %" PRIu64 " off %" PRIu64 " type %u %s%s%s%s | ret %d%s%s%s\n",
-           mine, (uint64_t)reqs.size, (uint64_t)reqs.alignment, reqs.memoryTypeBits,
+           (const void *)img, mine, (uint64_t)reqs.size, (uint64_t)reqs.alignment, reqs.memoryTypeBits,
            (uint64_t)mem->allocation_size, (uint64_t)offset, mem->memory_type_index,
            mem->winq_imported ? "imported" : "local", mem->exported ? " exported" : "",
            mem->winq_mirror ? " mirrored" : "", mem->dedicated ? " dedicated" : "", (int)ret,

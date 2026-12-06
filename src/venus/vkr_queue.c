@@ -20,9 +20,13 @@
 #include "winq_dbg.h"
 
 #define WINQ_LOST(what, ctx, dev, r)                                                      \
-   winq_log_lost((what), (int)(r), (ctx) ? (ctx)->ctx_id : 0,                            \
-                 (ctx) ? (ctx)->debug_name : NULL,                                       \
-                 (dev)->physical_device->properties.deviceName)
+   do {                                                                                  \
+      winq_log_lost((what), (int)(r), (ctx) ? (ctx)->ctx_id : 0,                         \
+                    (ctx) ? (ctx)->debug_name : NULL,                                    \
+                    (dev)->physical_device->properties.deviceName);                      \
+      if ((r) == VK_ERROR_DEVICE_LOST)                                                   \
+         vkr_device_winq_report_fault(dev);                                              \
+   } while (0)
 
 static void
 winq_log_submit(const char *what,
