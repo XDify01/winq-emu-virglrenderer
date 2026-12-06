@@ -51,6 +51,12 @@ struct vkr_context {
 
    char *debug_name;
    enum vkr_context_validate_level validate_level;
+
+   /* WINQ: ring of recently decoded command types (WINQ_CMD_TRACE) */
+#define WINQ_TRACE_LEN 1024
+   uint16_t winq_trace[WINQ_TRACE_LEN];
+   uint32_t winq_trace_pos;
+   bool winq_trace_dumped;
    bool validate_fatal;
 
    /* true if ENABLE_RENDER_SERVER_WORKER_THREAD is defined */
@@ -106,6 +112,9 @@ struct vkr_context {
    struct list_head head;
    struct vulkan_library vulkan_library;
 };
+
+void
+vkr_context_winq_dump_trace(struct vkr_context *ctx, const char *why);
 
 struct vkr_context *
 vkr_context_create(uint32_t ctx_id,

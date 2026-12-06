@@ -71,6 +71,32 @@ winq_image_external_mode(void)
    return mode;
 }
 
+/* WINQ: WINQ_CMD_TRACE=1 keeps the last Venus commands each context
+ * decoded and prints them when that context's device is lost.
+ * WINQ_SUBMIT_SYNC=1 waits (up to 2 s) after every queue submit so a
+ * device loss is pinned to the submit that caused it. */
+static inline bool
+winq_cmd_trace_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_CMD_TRACE");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
+static inline bool
+winq_submit_sync_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_SUBMIT_SYNC");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
 /* WINQ: log every Vulkan call that reports VK_ERROR_DEVICE_LOST (-4), with
  * the context and GPU, so the first loss can be told from the fallout. */
 #include <stdio.h>

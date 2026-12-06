@@ -24,8 +24,10 @@
       winq_log_lost((what), (int)(r), (ctx) ? (ctx)->ctx_id : 0,                         \
                     (ctx) ? (ctx)->debug_name : NULL,                                    \
                     (dev)->physical_device->properties.deviceName);                      \
-      if ((r) == VK_ERROR_DEVICE_LOST)                                                   \
+      if ((r) == VK_ERROR_DEVICE_LOST) {                                                 \
          vkr_device_winq_report_fault(dev);                                              \
+         vkr_context_winq_dump_trace((ctx), (what));                                     \
+      }                                                                                  \
    } while (0)
 
 static void
@@ -48,6 +50,42 @@ winq_log_submit(const char *what,
            queue->device->physical_device->properties.deviceName, queue->family,
            submit_count, waits, cmds, signals, (int)fence, (int)r);
    fflush(stderr);
+}
+
+/* WINQ_SUBMIT_SYNC: wait for everything submitted so far on this queue,
+ * up to 2 s, so a device loss shows up on the submit that caused it. */
+static void
+winq_submit_sync(struct vkr_context *ctx, struct vkr_queue *queue, const char *what)
+{
+   if (!winq_submit_sync_enabled())
+      return;
+   struct vkr_device *dev = queue->device;
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   static uint32_t serial;
+   const uint32_t n = ++serial;
+
+   const VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   VkFence fence;
+   if (vk->CreateFence(dev->base.handle.device, &info, NULL, &fence) != VK_SUCCESS)
+      return;
+   mtx_lock(&queue->vk_mutex);
+   VkResult r = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, fence);
+   mtx_unlock(&queue->vk_mutex);
+   if (r == VK_SUCCESS)
+      r = vk->WaitForFences(dev->base.handle.device, 1, &fence, VK_TRUE, 2000000000ull);
+
+   if (r == VK_ERROR_DEVICE_LOST) {
+      fprintf(stderr, "[syncdbg] %s #%u ctx %u (%s): device lost while this submit ran\n",
+              what, n, ctx ? ctx->ctx_id : 0, ctx && ctx->debug_name ? ctx->debug_name : "?");
+      fflush(stderr);
+      WINQ_LOST(what, ctx, dev, r);
+   } else if (r == VK_TIMEOUT) {
+      fprintf(stderr, "[syncdbg] %s #%u ctx %u: still running after 2 s\n", what, n,
+              ctx ? ctx->ctx_id : 0);
+      fflush(stderr);
+      return; /* fence may still be pending; leak it */
+   }
+   vk->DestroyFence(dev->base.handle.device, fence, NULL);
 }
 
 static struct vkr_queue *
@@ -503,6 +541,8 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
 
    WINQ_LOST("vkQueueSubmit", (struct vkr_context *)dispatch->data, queue->device,
              args->ret);
+   if (args->ret == VK_SUCCESS)
+      winq_submit_sync(dispatch->data, queue, "vkQueueSubmit");
    if (winq_submit_dbg_enabled()) {
       uint32_t w = 0, c = 0, sg = 0;
       for (uint32_t i = 0; i < args->submitCount; i++) {
@@ -560,6 +600,8 @@ vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
 
    WINQ_LOST("vkQueueSubmit2", (struct vkr_context *)dispatch->data, queue->device,
              args->ret);
+   if (args->ret == VK_SUCCESS)
+      winq_submit_sync(dispatch->data, queue, "vkQueueSubmit2");
    if (winq_submit_dbg_enabled()) {
       uint32_t w = 0, c = 0, sg = 0;
       for (uint32_t i = 0; i < args->submitCount; i++) {

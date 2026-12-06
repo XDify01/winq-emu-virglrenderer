@@ -170,6 +170,42 @@ vkr_context_submit_fence(struct vkr_context *ctx,
    return ok;
 }
 
+void
+vkr_winq_trace_cmd(struct vn_dispatch_context *dispatch, VkCommandTypeEXT cmd_type)
+{
+   if (!winq_cmd_trace_enabled() || !dispatch->data)
+      return;
+   struct vkr_context *ctx = dispatch->data;
+   const uint32_t pos = ctx->winq_trace_pos++;
+   ctx->winq_trace[pos % WINQ_TRACE_LEN] = (uint16_t)cmd_type;
+}
+
+void
+vkr_context_winq_dump_trace(struct vkr_context *ctx, const char *why)
+{
+   if (!ctx || !winq_cmd_trace_enabled() || ctx->winq_trace_dumped)
+      return;
+   ctx->winq_trace_dumped = true;
+
+   const uint32_t end = ctx->winq_trace_pos;
+   const uint32_t start = end > WINQ_TRACE_LEN ? end - WINQ_TRACE_LEN : 0;
+   fprintf(stderr, "[cmdtrace] ctx %u (%s): last %u commands before %s (oldest first)\n",
+           ctx->ctx_id, ctx->debug_name ? ctx->debug_name : "?", end - start, why);
+   uint32_t i = start;
+   while (i < end) {
+      const uint16_t t = ctx->winq_trace[i % WINQ_TRACE_LEN];
+      uint32_t n = 1;
+      while (i + n < end && ctx->winq_trace[(i + n) % WINQ_TRACE_LEN] == t)
+         n++;
+      if (n > 1)
+         fprintf(stderr, "[cmdtrace]   #%u %s x%u\n", i, vn_dispatch_command_name(t), n);
+      else
+         fprintf(stderr, "[cmdtrace]   #%u %s\n", i, vn_dispatch_command_name(t));
+      i += n;
+   }
+   fflush(stderr);
+}
+
 bool
 vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
 {
