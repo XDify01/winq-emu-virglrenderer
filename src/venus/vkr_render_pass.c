@@ -326,11 +326,60 @@ winq_copy_region(const struct vkr_winq_fb_shadow *s, const VkRect2D *area, bool 
    };
 }
 
+/* records the copies/transitions that put each shadow in its starting layout:
+ * load[i] copies the LINEAR image (in layout[i]) into the shadow first */
+static void
+winq_shadow_prepare(struct vkr_command_buffer *cmd,
+                    uint32_t count,
+                    struct vkr_winq_fb_shadow *const *sh,
+                    const VkImageLayout *layout,
+                    const bool *load,
+                    const VkRect2D *area)
+{
+   struct vn_device_proc_table *vk = &cmd->device->proc_table;
+   VkCommandBuffer handle = cmd->base.handle.command_buffer;
+   VkImageMemoryBarrier pre[2 * VKR_WINQ_MAX_SHADOW], post[2 * VKR_WINQ_MAX_SHADOW];
+   uint32_t npre = 0, npost = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const struct vkr_winq_fb_shadow *s = sh[i];
+      if (load[i]) {
+         pre[npre++] = winq_barrier(s->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0, s->layers);
+         pre[npre++] = winq_barrier(s->linear, layout[i],
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->mip, s->layer,
+                                    s->layers);
+         post[npost++] = winq_barrier(s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      layout[i], 0, 0, s->layers);
+         post[npost++] = winq_barrier(s->linear, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      layout[i], s->mip, s->layer, s->layers);
+      } else if (layout[i] != VK_IMAGE_LAYOUT_UNDEFINED) {
+         pre[npre++] =
+            winq_barrier(s->image, VK_IMAGE_LAYOUT_UNDEFINED, layout[i], 0, 0, s->layers);
+      }
+   }
+
+   /* always: orders the previous frame's shadow -> LINEAR copy before this
+    * pass writes the shadow again */
+   winq_emit_barriers(cmd, npre, pre);
+   if (npost) {
+      for (uint32_t i = 0; i < count; i++) {
+         if (!load[i])
+            continue;
+         const VkImageCopy region = winq_copy_region(sh[i], area, true);
+         vk->CmdCopyImage(handle, sh[i]->linear, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          sh[i]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      }
+      winq_emit_barriers(cmd, npost, post);
+   }
+}
+
 void
 vkr_winq_shadow_begin(struct vkr_command_buffer *cmd, const VkRenderPassBeginInfo *info)
 {
    struct vkr_winq_shadow_pass *pass = &cmd->winq_pass;
-   pass->fb = NULL;
+   pass->count = 0;
+   pass->suspending = false;
    if (!info)
       return;
    struct vkr_framebuffer *fb = vkr_framebuffer_from_handle(info->framebuffer);
@@ -338,64 +387,30 @@ vkr_winq_shadow_begin(struct vkr_command_buffer *cmd, const VkRenderPassBeginInf
    if (!fb || !fb->winq_count || !rp || !rp->winq_valid)
       return;
 
-   struct vn_device_proc_table *vk = &cmd->device->proc_table;
-   VkCommandBuffer handle = cmd->base.handle.command_buffer;
-   VkImageMemoryBarrier pre[2 * VKR_WINQ_MAX_SHADOW], post[2 * VKR_WINQ_MAX_SHADOW];
-   uint32_t npre = 0, npost = 0;
    bool load[VKR_WINQ_MAX_SHADOW] = { false };
-
+   uint32_t n = 0;
    pass->area = info->renderArea;
    for (uint32_t i = 0; i < fb->winq_count; i++) {
-      const struct vkr_winq_fb_shadow *s = &fb->winq_shadow[i];
-      if (s->index >= rp->winq_count) {
-         pass->store[i] = false;
-         pass->initial[i] = pass->final[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+      struct vkr_winq_fb_shadow *s = &fb->winq_shadow[i];
+      if (s->index >= rp->winq_count)
          continue;
-      }
       const struct vkr_winq_rp_attachment *a = &rp->winq_att[s->index];
-      pass->initial[i] = a->initial;
-      pass->final[i] = a->final;
-      pass->store[i] = a->store == VK_ATTACHMENT_STORE_OP_STORE;
-      load[i] = a->load == VK_ATTACHMENT_LOAD_OP_LOAD &&
+      pass->sh[n] = s;
+      pass->initial[n] = a->initial;
+      pass->final[n] = a->final;
+      pass->store[n] = a->store == VK_ATTACHMENT_STORE_OP_STORE;
+      load[n] = a->load == VK_ATTACHMENT_LOAD_OP_LOAD &&
                 a->initial != VK_IMAGE_LAYOUT_UNDEFINED;
-      if (load[i]) {
-         pre[npre++] = winq_barrier(s->image, VK_IMAGE_LAYOUT_UNDEFINED,
-                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0, s->layers);
-         pre[npre++] = winq_barrier(s->linear, a->initial,
-                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->mip, s->layer,
-                                    s->layers);
-         post[npost++] = winq_barrier(s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                      a->initial, 0, 0, s->layers);
-         post[npost++] = winq_barrier(s->linear, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                      a->initial, s->mip, s->layer, s->layers);
-      } else if (a->initial != VK_IMAGE_LAYOUT_UNDEFINED) {
-         pre[npre++] =
-            winq_barrier(s->image, VK_IMAGE_LAYOUT_UNDEFINED, a->initial, 0, 0, s->layers);
-      }
+      n++;
    }
-   pass->fb = fb;
-
-   /* always: orders the previous frame's shadow -> LINEAR copy before this
-    * render pass writes the shadow again */
-   winq_emit_barriers(cmd, npre, pre);
-   if (npost) {
-      for (uint32_t i = 0; i < fb->winq_count; i++) {
-         if (!load[i])
-            continue;
-         const struct vkr_winq_fb_shadow *s = &fb->winq_shadow[i];
-         const VkImageCopy region = winq_copy_region(s, &pass->area, true);
-         vk->CmdCopyImage(handle, s->linear, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->image,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-      }
-      winq_emit_barriers(cmd, npost, post);
-   }
+   pass->count = n;
+   winq_shadow_prepare(cmd, n, pass->sh, pass->initial, load, &pass->area);
 
    static int begin_lines;
    if (winq_shadow_log(&begin_lines, 8)) {
-      fprintf(stderr, "[shadowdbg] begin render pass: %u shadow(s), area %d,%d %ux%u%s\n",
-              fb->winq_count, info->renderArea.offset.x, info->renderArea.offset.y,
-              info->renderArea.extent.width, info->renderArea.extent.height,
-              npost ? ", loaded" : "");
+      fprintf(stderr, "[shadowdbg] begin render pass: %u shadow(s), area %d,%d %ux%u\n", n,
+              info->renderArea.offset.x, info->renderArea.offset.y,
+              info->renderArea.extent.width, info->renderArea.extent.height);
       fflush(stderr);
    }
 }
@@ -404,9 +419,9 @@ void
 vkr_winq_shadow_end(struct vkr_command_buffer *cmd)
 {
    struct vkr_winq_shadow_pass *pass = &cmd->winq_pass;
-   struct vkr_framebuffer *fb = pass->fb;
-   pass->fb = NULL;
-   if (!fb)
+   const uint32_t count = pass->count;
+   pass->count = 0;
+   if (!count || pass->suspending)
       return;
 
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
@@ -414,19 +429,22 @@ vkr_winq_shadow_end(struct vkr_command_buffer *cmd)
    VkImageMemoryBarrier pre[2 * VKR_WINQ_MAX_SHADOW], post[VKR_WINQ_MAX_SHADOW];
    uint32_t npre = 0, npost = 0, ncopy = 0;
 
-   for (uint32_t i = 0; i < fb->winq_count; i++) {
-      const struct vkr_winq_fb_shadow *s = &fb->winq_shadow[i];
+   for (uint32_t i = 0; i < count; i++) {
+      const struct vkr_winq_fb_shadow *s = pass->sh[i];
       if (pass->final[i] == VK_IMAGE_LAYOUT_UNDEFINED)
          continue;
       const bool full = pass->area.offset.x == 0 && pass->area.offset.y == 0 &&
                         pass->area.extent.width >= s->extent.width &&
                         pass->area.extent.height >= s->extent.height;
-      /* the LINEAR image never went through the render pass, so it is still
-       * in the render pass's initial layout */
+      /* the LINEAR image was never an attachment, so it is still in the
+       * layout it had at begin */
       const VkImageLayout from = full ? VK_IMAGE_LAYOUT_UNDEFINED : pass->initial[i];
       if (!pass->store[i]) {
-         pre[npre++] = winq_barrier(s->linear, from, pass->final[i], s->mip, s->layer,
-                                    s->layers);
+         /* not stored (DONT_CARE / NONE): leave the LINEAR contents, only do
+          * the render pass's layout change */
+         if (pass->final[i] != pass->initial[i])
+            pre[npre++] = winq_barrier(s->linear, pass->initial[i], pass->final[i], s->mip,
+                                       s->layer, s->layers);
          continue;
       }
       ncopy++;
@@ -441,10 +459,10 @@ vkr_winq_shadow_end(struct vkr_command_buffer *cmd)
       return;
 
    winq_emit_barriers(cmd, npre, pre);
-   for (uint32_t i = 0; i < fb->winq_count; i++) {
+   for (uint32_t i = 0; i < count; i++) {
       if (!pass->store[i] || pass->final[i] == VK_IMAGE_LAYOUT_UNDEFINED)
          continue;
-      const struct vkr_winq_fb_shadow *s = &fb->winq_shadow[i];
+      const struct vkr_winq_fb_shadow *s = pass->sh[i];
       const VkImageCopy region = winq_copy_region(s, &pass->area, false);
       vk->CmdCopyImage(handle, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->linear,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -454,9 +472,109 @@ vkr_winq_shadow_end(struct vkr_command_buffer *cmd)
 
    static int end_lines;
    if (winq_shadow_log(&end_lines, 8)) {
-      fprintf(stderr, "[shadowdbg] end render pass: copied %u shadow(s) to LINEAR\n", ncopy);
+      fprintf(stderr, "[shadowdbg] end: copied %u shadow(s) to LINEAR\n", ncopy);
       fflush(stderr);
    }
+}
+
+/* ---- dynamic rendering ----
+ * The views come with each vkCmdBeginRendering, so the shadow lives on the
+ * LINEAR image view, made on first use. Layouts don't change across dynamic
+ * rendering: the LINEAR image stays in the attachment's imageLayout. */
+
+void
+vkr_image_view_winq_release(struct vkr_device *dev, struct vkr_image_view *view)
+{
+   if (!view || !view->winq_shadow)
+      return;
+   winq_destroy_shadow(dev, view->winq_shadow);
+   free(view->winq_shadow);
+   view->winq_shadow = NULL;
+}
+
+static struct vkr_winq_fb_shadow *
+winq_view_shadow(struct vkr_device *dev, struct vkr_image_view *view)
+{
+   if (view->winq_shadow)
+      return view->winq_shadow;
+   const struct vkr_winq_view_params *v = &view->winq;
+   if (!v->valid || v->img.tiling != VK_IMAGE_TILING_LINEAR ||
+       v->img.type != VK_IMAGE_TYPE_2D || v->img.samples != VK_SAMPLE_COUNT_1_BIT ||
+       winq_format_is_depth(v->img.format) ||
+       !(v->range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) ||
+       (v->type != VK_IMAGE_VIEW_TYPE_2D && v->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY))
+      return NULL;
+   struct vkr_winq_fb_shadow *s = calloc(1, sizeof(*s));
+   if (!s)
+      return NULL;
+   if (!winq_create_shadow(dev, v, 0, s)) {
+      free(s);
+      return NULL;
+   }
+   view->winq_shadow = s;
+   return s;
+}
+
+void
+vkr_winq_rendering_begin(struct vkr_command_buffer *cmd, const VkRenderingInfo *info)
+{
+   struct vkr_winq_shadow_pass *pass = &cmd->winq_pass;
+   pass->count = 0;
+   pass->suspending = false;
+   const int mode = winq_linear_shadow_mode();
+   if (!mode || !info || !info->colorAttachmentCount || !info->pColorAttachments)
+      return;
+   const bool depth = (info->pDepthAttachment && info->pDepthAttachment->imageView) ||
+                      (info->pStencilAttachment && info->pStencilAttachment->imageView);
+   if (mode == 1 && !depth)
+      return;
+
+   bool load[VKR_WINQ_MAX_SHADOW] = { false };
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < info->colorAttachmentCount && n < VKR_WINQ_MAX_SHADOW; i++) {
+      const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
+      struct vkr_image_view *view = vkr_image_view_from_handle(a->imageView);
+      if (!view)
+         continue;
+      struct vkr_winq_fb_shadow *s = winq_view_shadow(cmd->device, view);
+      if (!s)
+         continue;
+      pass->sh[n] = s;
+      pass->color[n] = i;
+      pass->initial[n] = a->imageLayout;
+      pass->final[n] = a->imageLayout;
+      pass->store[n] = a->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+      load[n] = a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                a->imageLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+      n++;
+   }
+   if (!n)
+      return;
+   pass->count = n;
+   pass->area = info->renderArea;
+   pass->suspending = info->flags & VK_RENDERING_SUSPENDING_BIT;
+
+   /* a resumed pass continues in the shadow as it was left */
+   if (!(info->flags & VK_RENDERING_RESUMING_BIT))
+      winq_shadow_prepare(cmd, n, pass->sh, pass->initial, load, &pass->area);
+
+   static int lines;
+   if (winq_shadow_log(&lines, 8)) {
+      fprintf(stderr,
+              "[shadowdbg] begin rendering: %u shadow(s), area %d,%d %ux%u flags 0x%x\n", n,
+              info->renderArea.offset.x, info->renderArea.offset.y,
+              info->renderArea.extent.width, info->renderArea.extent.height, info->flags);
+      fflush(stderr);
+   }
+}
+
+void
+vkr_winq_rendering_substitute(struct vkr_command_buffer *cmd, const VkRenderingInfo *info)
+{
+   const struct vkr_winq_shadow_pass *pass = &cmd->winq_pass;
+   VkRenderingAttachmentInfo *atts = (VkRenderingAttachmentInfo *)info->pColorAttachments;
+   for (uint32_t i = 0; i < pass->count; i++)
+      atts[pass->color[i]].imageView = pass->sh[i]->view;
 }
 #endif /* _WIN32 */
 

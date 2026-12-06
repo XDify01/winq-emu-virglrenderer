@@ -209,7 +209,7 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
 
 #ifdef _WIN32
-   cmd->winq_pass.fb = NULL;
+   cmd->winq_pass.count = 0;
 #endif
    vn_replace_vkBeginCommandBuffer_args_handle(args);
    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
@@ -1033,6 +1033,16 @@ static void
 vkr_dispatch_vkCmdBeginRendering(UNUSED struct vn_dispatch_context *ctx,
                                  struct vn_command_vkCmdBeginRendering *args)
 {
+#ifdef _WIN32
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   vkr_winq_rendering_begin(cmd, args->pRenderingInfo);
+   if (cmd->winq_pass.count) {
+      vn_replace_vkCmdBeginRendering_args_handle(args);
+      vkr_winq_rendering_substitute(cmd, args->pRenderingInfo);
+      cmd->device->proc_table.CmdBeginRendering(args->commandBuffer, args->pRenderingInfo);
+      return;
+   }
+#endif
    VKR_CMD_CALL(CmdBeginRendering, args, args->pRenderingInfo);
 }
 
@@ -1040,7 +1050,13 @@ static void
 vkr_dispatch_vkCmdEndRendering(UNUSED struct vn_dispatch_context *ctx,
                                struct vn_command_vkCmdEndRendering *args)
 {
+#ifdef _WIN32
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRendering, args);
+#ifdef _WIN32
+   vkr_winq_shadow_end(winq_cmd);
+#endif
 }
 
 static void

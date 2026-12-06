@@ -63,9 +63,22 @@ vkr_framebuffer_winq_release(struct vkr_device *dev, struct vkr_framebuffer *fb)
 void
 vkr_winq_shadow_begin(struct vkr_command_buffer *cmd, const VkRenderPassBeginInfo *info);
 
-/* call after the host vkCmdEndRenderPass(2) */
+/* call after the host vkCmdEndRenderPass(2) / vkCmdEndRendering */
 void
 vkr_winq_shadow_end(struct vkr_command_buffer *cmd);
+
+struct vkr_image_view;
+
+void
+vkr_image_view_winq_release(struct vkr_device *dev, struct vkr_image_view *view);
+
+/* dynamic rendering: call before handle replacement (guest handles) */
+void
+vkr_winq_rendering_begin(struct vkr_command_buffer *cmd, const VkRenderingInfo *info);
+
+/* dynamic rendering: call after handle replacement, before the host call */
+void
+vkr_winq_rendering_substitute(struct vkr_command_buffer *cmd, const VkRenderingInfo *info);
 #endif
 
 #endif /* VKR_RENDER_PASS_H */

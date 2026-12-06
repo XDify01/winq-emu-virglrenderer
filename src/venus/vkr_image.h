@@ -32,6 +32,8 @@ struct vkr_image_view {
    struct vkr_object base;
 #ifdef _WIN32
    struct vkr_winq_view_params winq;
+   /* tiled shadow for dynamic rendering (vkr_render_pass.c), lazily made */
+   struct vkr_winq_fb_shadow *winq_shadow;
 #endif
 };
 VKR_DEFINE_OBJECT_CAST(image_view, VK_OBJECT_TYPE_IMAGE_VIEW, VkImageView)

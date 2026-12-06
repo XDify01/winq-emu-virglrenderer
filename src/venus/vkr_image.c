@@ -10,6 +10,7 @@
 #include "vkr_physical_device.h"
 #include "vkr_device_memory.h"
 #include "winq_dbg.h"
+#include "vkr_render_pass.h"
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -581,6 +582,10 @@ static void
 vkr_dispatch_vkDestroyImageView(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkDestroyImageView *args)
 {
+#ifdef _WIN32
+   vkr_image_view_winq_release(vkr_device_from_handle(args->device),
+                               vkr_image_view_from_handle(args->imageView));
+#endif
    vkr_image_view_destroy_and_remove(dispatch->data, args);
 }
 

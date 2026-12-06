@@ -15,6 +15,7 @@
 #include "vkr_device_memory.h"
 #include "vkr_physical_device.h"
 #include "vkr_queue.h"
+#include "vkr_image.h"
 #include "vkr_render_pass.h"
 #include "vkr_win32_shim.h"
 #include "winq_dbg.h"
@@ -627,6 +628,9 @@ vkr_device_object_destroy(struct vkr_context *ctx,
          break;
       case VK_OBJECT_TYPE_IMAGE_VIEW:
          vk->DestroyImageView(device, obj->handle.image_view, NULL);
+#ifdef _WIN32
+         vkr_image_view_winq_release(dev, (struct vkr_image_view *)obj);
+#endif
          break;
       case VK_OBJECT_TYPE_SHADER_MODULE:
          vk->DestroyShaderModule(device, obj->handle.shader_module, NULL);
