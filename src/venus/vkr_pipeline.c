@@ -82,6 +82,107 @@ winq_pipe_edit(struct vn_command_vkCreateGraphicsPipelines *args)
    }
 }
 
+/* WINQ [dyndbg]: dump dynamic-rendering graphics pipelines (renderPass NULL)
+ * before they reach the driver, to find what NVIDIA trips over. */
+static void
+winq_chain(char *buf, size_t n, const void *next)
+{
+   int o = snprintf(buf, n, "next");
+   for (const VkBaseInStructure *p = next; p && o < (int)n - 16; p = p->pNext)
+      o += snprintf(buf + o, n - o, " %d", (int)p->sType);
+}
+
+static bool
+winq_dyn_pipe_dump(const struct vn_command_vkCreateGraphicsPipelines *args)
+{
+   static int pipes;
+   bool dumped = false;
+   if (!winq_dbg_enabled() || !args->pCreateInfos || pipes >= 16)
+      return false;
+   for (uint32_t i = 0; i < args->createInfoCount && pipes < 16; i++) {
+      const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
+      if (info->renderPass != VK_NULL_HANDLE)
+         continue;
+      pipes++;
+      dumped = true;
+      char c[256];
+      winq_chain(c, sizeof(c), info->pNext);
+      fprintf(stderr,
+              "[dyndbg] pipeline %u/%u flags 0x%x stages %u layout %p base %p/%d %s\n", i,
+              args->createInfoCount, info->flags, info->stageCount, (void *)info->layout,
+              (void *)info->basePipelineHandle, info->basePipelineIndex, c);
+      const VkPipelineRenderingCreateInfo *r =
+         vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+      if (r) {
+         fprintf(stderr, "[dyndbg]   rendering: viewMask 0x%x colors %u (%p):", r->viewMask,
+                 r->colorAttachmentCount, (const void *)r->pColorAttachmentFormats);
+         for (uint32_t j = 0; r->pColorAttachmentFormats && j < r->colorAttachmentCount; j++)
+            fprintf(stderr, " %d", (int)r->pColorAttachmentFormats[j]);
+         fprintf(stderr, " depth %d stencil %d\n", (int)r->depthAttachmentFormat,
+                 (int)r->stencilAttachmentFormat);
+      } else {
+         fprintf(stderr, "[dyndbg]   no VkPipelineRenderingCreateInfo\n");
+      }
+      for (uint32_t j = 0; info->pStages && j < info->stageCount; j++) {
+         const VkPipelineShaderStageCreateInfo *st = &info->pStages[j];
+         winq_chain(c, sizeof(c), st->pNext);
+         fprintf(stderr, "[dyndbg]   stage 0x%x flags 0x%x module %p entry %s spec %p %s\n",
+                 st->stage, st->flags, (void *)st->module, st->pName ? st->pName : "(null)",
+                 (const void *)st->pSpecializationInfo, c);
+      }
+      const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
+      const VkPipelineInputAssemblyStateCreateInfo *ia = info->pInputAssemblyState;
+      const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
+      const VkPipelineRasterizationStateCreateInfo *rs = info->pRasterizationState;
+      const VkPipelineMultisampleStateCreateInfo *ms = info->pMultisampleState;
+      const VkPipelineDepthStencilStateCreateInfo *ds = info->pDepthStencilState;
+      const VkPipelineColorBlendStateCreateInfo *cb = info->pColorBlendState;
+      const VkPipelineDynamicStateCreateInfo *dy = info->pDynamicState;
+      fprintf(stderr,
+              "[dyndbg]   vi %p (%u bind %u attr) ia %p (topo %d) tess %p vp %p (%u/%p "
+              "%u/%p)\n",
+              (const void *)vi, vi ? vi->vertexBindingDescriptionCount : 0,
+              vi ? vi->vertexAttributeDescriptionCount : 0, (const void *)ia,
+              ia ? (int)ia->topology : -1, (const void *)info->pTessellationState,
+              (const void *)vp, vp ? vp->viewportCount : 0,
+              vp ? (const void *)vp->pViewports : NULL, vp ? vp->scissorCount : 0,
+              vp ? (const void *)vp->pScissors : NULL);
+      if (rs) {
+         winq_chain(c, sizeof(c), rs->pNext);
+         fprintf(stderr, "[dyndbg]   rs discard %u poly %d cull 0x%x front %d %s\n",
+                 rs->rasterizerDiscardEnable, (int)rs->polygonMode, rs->cullMode,
+                 (int)rs->frontFace, c);
+      }
+      fprintf(stderr, "[dyndbg]   ms %p samples %d mask %p | ds %p", (const void *)ms,
+              ms ? (int)ms->rasterizationSamples : 0, ms ? (const void *)ms->pSampleMask : NULL,
+              (const void *)ds);
+      if (ds)
+         fprintf(stderr, " (test %u write %u op %d stencil %u)", ds->depthTestEnable,
+                 ds->depthWriteEnable, (int)ds->depthCompareOp, ds->stencilTestEnable);
+      fprintf(stderr, "\n");
+      if (cb) {
+         winq_chain(c, sizeof(c), cb->pNext);
+         fprintf(stderr, "[dyndbg]   cb flags 0x%x logicOp %u attachments %u (%p) %s\n",
+                 cb->flags, cb->logicOpEnable, cb->attachmentCount,
+                 (const void *)cb->pAttachments, c);
+      } else {
+         fprintf(stderr, "[dyndbg]   cb (null)\n");
+      }
+      if (dy) {
+         fprintf(stderr, "[dyndbg]   dynamic %u:", dy->dynamicStateCount);
+         for (uint32_t j = 0; dy->pDynamicStates && j < dy->dynamicStateCount; j++)
+            fprintf(stderr, " %d", (int)dy->pDynamicStates[j]);
+         fprintf(stderr, "\n");
+      }
+      if (r && cb && cb->attachmentCount != r->colorAttachmentCount &&
+          !(rs && rs->rasterizerDiscardEnable))
+         fprintf(stderr, "[dyndbg]   MISMATCH: blend attachments %u vs colour formats %u\n",
+                 cb->attachmentCount, r->colorAttachmentCount);
+      fflush(stderr);
+   }
+   return dumped;
+}
+
 static void
 vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCreateShaderModule *args)
@@ -190,8 +291,18 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
    struct object_array arr;
 
    winq_pipe_edit(args);
-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+   const bool dyn_dumped = winq_dyn_pipe_dump(args);
+   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS) {
+      if (dyn_dumped) {
+         fprintf(stderr, "[dyndbg]   create failed (%d)\n", (int)args->ret);
+         fflush(stderr);
+      }
       return;
+   }
+   if (dyn_dumped) {
+      fprintf(stderr, "[dyndbg]   created (%d)\n", (int)args->ret);
+      fflush(stderr);
+   }
 
    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
 }
