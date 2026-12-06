@@ -60,14 +60,12 @@ winq_rp_edit(VkRenderPassCreateInfo *info)
  * buffer copies shadow -> LINEAR image at end (and LINEAR -> shadow at begin
  * when the attachment is loaded). */
 
-static int winq_shadow_lines;
-
 static bool
-winq_shadow_log(void)
+winq_shadow_log(int *lines, int cap)
 {
-   if (!winq_dbg_enabled() || winq_shadow_lines >= 40)
+   if (!winq_dbg_enabled() || *lines >= cap)
       return false;
-   winq_shadow_lines++;
+   (*lines)++;
    return true;
 }
 
@@ -219,7 +217,8 @@ winq_create_shadow(struct vkr_device *dev,
    if (r != VK_SUCCESS)
       goto fail;
 
-   if (winq_shadow_log()) {
+   static int create_lines;
+   if (winq_shadow_log(&create_lines, 24)) {
       fprintf(stderr,
               "[shadowdbg] attachment %u: LINEAR image %p fmt %d %ux%u mip %u layers %u+%u "
               "-> tiled shadow %p (mem type %d, %llu bytes)\n",
@@ -391,7 +390,8 @@ vkr_winq_shadow_begin(struct vkr_command_buffer *cmd, const VkRenderPassBeginInf
       winq_emit_barriers(cmd, npost, post);
    }
 
-   if (winq_shadow_log()) {
+   static int begin_lines;
+   if (winq_shadow_log(&begin_lines, 8)) {
       fprintf(stderr, "[shadowdbg] begin render pass: %u shadow(s), area %d,%d %ux%u%s\n",
               fb->winq_count, info->renderArea.offset.x, info->renderArea.offset.y,
               info->renderArea.extent.width, info->renderArea.extent.height,
@@ -452,7 +452,8 @@ vkr_winq_shadow_end(struct vkr_command_buffer *cmd)
    if (npost)
       winq_emit_barriers(cmd, npost, post);
 
-   if (winq_shadow_log()) {
+   static int end_lines;
+   if (winq_shadow_log(&end_lines, 8)) {
       fprintf(stderr, "[shadowdbg] end render pass: copied %u shadow(s) to LINEAR\n", ncopy);
       fflush(stderr);
    }

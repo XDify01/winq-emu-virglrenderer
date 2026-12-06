@@ -727,9 +727,13 @@ vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
 {
    if (winq_skip_end_rp(args->commandBuffer))
       return;
+#ifdef _WIN32
+   /* look up before VKR_CMD_CALL replaces the handle with the host one */
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRenderPass, args);
 #ifdef _WIN32
-   vkr_winq_shadow_end(vkr_command_buffer_from_handle(args->commandBuffer));
+   vkr_winq_shadow_end(winq_cmd);
 #endif
 }
 
@@ -786,9 +790,13 @@ vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
 {
    if (winq_skip_end_rp(args->commandBuffer))
       return;
+#ifdef _WIN32
+   /* look up before VKR_CMD_CALL replaces the handle with the host one */
+   struct vkr_command_buffer *winq_cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+#endif
    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
 #ifdef _WIN32
-   vkr_winq_shadow_end(vkr_command_buffer_from_handle(args->commandBuffer));
+   vkr_winq_shadow_end(winq_cmd);
 #endif
 }
 
