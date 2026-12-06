@@ -23,6 +23,7 @@ static inline int getpagesize(void) {
 #include "util/os_file.h"
 
 #include "vkr_device_memory_gen.h"
+#include "vkr_physical_device.h"
 
 #ifdef _WIN32
 /*
@@ -36,6 +37,8 @@ struct vkr_win32_export_entry {
    const struct vkr_device_memory *mem;
    uint32_t memory_type_index;
    uint64_t allocation_size;
+   uint8_t luid[VK_LUID_SIZE]; /* exporting GPU */
+   bool luid_valid;
 };
 
 #define VKR_WIN32_MAX_EXPORTS 1024
@@ -77,6 +80,10 @@ vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
          .memory_type_index = mem->memory_type_index,
          .allocation_size = mem->allocation_size,
       };
+      const struct vkr_physical_device *pdev = mem->device->physical_device;
+      struct vkr_win32_export_entry *e = &vkr_win32_exports[vkr_win32_export_count - 1];
+      e->luid_valid = pdev->id_properties.deviceLUIDValid;
+      memcpy(e->luid, pdev->id_properties.deviceLUID, VK_LUID_SIZE);
       ref = NULL;
    }
    ReleaseSRWLockExclusive(&vkr_win32_export_lock);
@@ -100,16 +107,39 @@ vkr_win32_export_forget(const struct vkr_device_memory *mem)
    ReleaseSRWLockExclusive(&vkr_win32_export_lock);
 }
 
-static bool
-vkr_win32_export_lookup(HANDLE handle, uint32_t *out_type, uint64_t *out_size)
+/* Returns 1 if the handle was exported on the importer's GPU, -1 if it was
+ * exported on a different GPU (the memory type index, and the memory itself,
+ * mean nothing there), 0 if unknown.
+ */
+static int
+vkr_win32_export_lookup(HANDLE handle,
+                        const struct vkr_physical_device *importer,
+                        uint32_t *out_type,
+                        uint64_t *out_size)
 {
-   bool found = false;
+   int found = 0;
    AcquireSRWLockShared(&vkr_win32_export_lock);
    for (int i = 0; i < vkr_win32_export_count; i++) {
-      if (vkr_win32_same_object(vkr_win32_exports[i].ref, handle)) {
-         *out_type = vkr_win32_exports[i].memory_type_index;
-         *out_size = vkr_win32_exports[i].allocation_size;
-         found = true;
+      const struct vkr_win32_export_entry *e = &vkr_win32_exports[i];
+      if (vkr_win32_same_object(e->ref, handle)) {
+         *out_type = e->memory_type_index;
+         *out_size = e->allocation_size;
+         found = 1;
+         if (importer && e->luid_valid && importer->id_properties.deviceLUIDValid &&
+             memcmp(e->luid, importer->id_properties.deviceLUID, VK_LUID_SIZE)) {
+            found = -1;
+            if (winq_dbg_enabled()) {
+               const uint8_t *a = e->luid, *b = importer->id_properties.deviceLUID;
+               fprintf(stderr,
+                       "[importdbg] venus: cross-GPU import refused (exporter luid "
+                       "%02x%02x%02x%02x%02x%02x%02x%02x, importer \"%s\" luid "
+                       "%02x%02x%02x%02x%02x%02x%02x%02x)\n",
+                       a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                       importer->properties.deviceName, b[0], b[1], b[2], b[3], b[4],
+                       b[5], b[6], b[7]);
+               fflush(stderr);
+            }
+         }
          break;
       }
    }
@@ -117,7 +147,7 @@ vkr_win32_export_lookup(HANDLE handle, uint32_t *out_type, uint64_t *out_size)
    return found;
 }
 #endif /* _WIN32 */
-#include "vkr_physical_device.h"
+
 
 static bool
 vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
@@ -465,8 +495,15 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       if (import_info == (const void *)&local_import_win32_info) {
          uint32_t exp_type;
          uint64_t exp_size;
-         if (vkr_win32_export_lookup(local_import_win32_info.handle, &exp_type,
-                                     &exp_size)) {
+         const int exp_found = vkr_win32_export_lookup(
+            local_import_win32_info.handle, physical_dev, &exp_type, &exp_size);
+         if (exp_found < 0) {
+            /* exported on another GPU: the handle cannot be imported here */
+            CloseHandle(local_import_win32_info.handle);
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
+         if (exp_found > 0) {
             if (winq_dbg_enabled())
                fprintf(stderr,
                     "[blobdbg] alloc import: guest type %u size %" PRIu64
@@ -748,10 +785,18 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
 #ifdef _WIN32
    uint32_t exp_type;
    uint64_t exp_size;
-   if ((res->fd_type == VIRGL_RESOURCE_FD_DMABUF ||
-        res->fd_type == VIRGL_RESOURCE_FD_OPAQUE) &&
-       vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd), &exp_type,
-                               &exp_size)) {
+   int exp_found = 0;
+   if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF || res->fd_type == VIRGL_RESOURCE_FD_OPAQUE)
+      exp_found = vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd),
+                                          dev->physical_device, &exp_type, &exp_size);
+   if (exp_found < 0) {
+      /* Exported on another GPU. Answering with the exporter's memory type
+       * index would point the guest at an unrelated (or missing) type here.
+       */
+      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      return;
+   }
+   if (exp_found > 0) {
       args->ret = VK_SUCCESS;
       args->pMemoryResourceProperties->memoryTypeBits = 1u << exp_type;
       VkMemoryResourceAllocationSizePropertiesMESA *size_props =
