@@ -13400,6 +13400,125 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
    return NULL;
 }
 
+#ifdef _WIN32
+/* WINQ: GL_EXT_memory_object_win32 import helpers.
+ *
+ * The host GL driver may refuse glTexStorageMem2DEXT for some formats on
+ * linear-tiled memory (seen on NVIDIA: GL_RGB10_A2 gives
+ * GL_INVALID_OPERATION for a 10-bit Venus swapchain image that KWin
+ * imports). With check-gl-errors on, that error poisons the whole guest GL
+ * context and the guest compositor hangs. These helpers retry through a
+ * texture view and, failing that, give the guest a plain texture. */
+
+static bool winq_import_dbg(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("WINQ_VIRGL_DEBUG");
+      on = e && *e && *e != '0';
+   }
+   return on;
+}
+
+static GLenum winq_gl_drain_errors(void)
+{
+   GLenum first = glGetError();
+   if (first != GL_NO_ERROR)
+      while (glGetError() != GL_NO_ERROR) {}
+   return first;
+}
+
+/* A format the driver takes for linear memory that shares the 32-bit
+ * texture-view class with internalformat, or GL_NONE. */
+static GLenum winq_view_storage_format(GLenum internalformat)
+{
+   switch (internalformat) {
+   case GL_RGB10_A2:
+   case GL_RGB10_A2UI:
+   case GL_R11F_G11F_B10F:
+   case GL_RGB9_E5:
+   case GL_SRGB8_ALPHA8:
+   case GL_RGBA8_SNORM:
+   case GL_RG16:
+   case GL_RG16F:
+   case GL_R32F:
+      return GL_RGBA8;
+   default:
+      return GL_NONE;
+   }
+}
+
+/* Put the imported memory in an RGBA8 texture and make gr->gl_id a view of
+ * it in internalformat. The view keeps the storage alive. */
+static bool winq_memobj_view_import(struct vrend_resource *gr,
+                                    GLenum internalformat,
+                                    GLsizei width, GLsizei height)
+{
+   GLenum storage_format = winq_view_storage_format(internalformat);
+   GLuint base = 0, view = 0;
+   GLenum err;
+
+   if (storage_format == GL_NONE || !has_feature(feat_texture_view))
+      return false;
+
+   glGenTextures(1, &base);
+   glBindTexture(gr->target, base);
+   glTexParameteri(gr->target, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+   glTexStorageMem2DEXT(gr->target, 1, storage_format, width, height,
+                        gr->memobj, 0);
+   glBindTexture(gr->target, 0);
+   err = winq_gl_drain_errors();
+   if (winq_import_dbg())
+      fprintf(stderr, "[importdbg] storage as 0x%x for view 0x%x: gl error 0x%x\n",
+              storage_format, internalformat, err);
+   if (err != GL_NO_ERROR) {
+      glDeleteTextures(1, &base);
+      return false;
+   }
+
+   glGenTextures(1, &view);
+   glTextureView(view, gr->target, base, internalformat, 0, 1, 0, 1);
+   err = winq_gl_drain_errors();
+   if (winq_import_dbg())
+      fprintf(stderr, "[importdbg] view 0x%x of tex %u: gl error 0x%x\n",
+              internalformat, base, err);
+   if (err != GL_NO_ERROR) {
+      glDeleteTextures(1, &view);
+      glDeleteTextures(1, &base);
+      return false;
+   }
+
+   glDeleteTextures(1, &base);
+   glDeleteTextures(1, &gr->gl_id);
+   gr->gl_id = view;
+   return true;
+}
+
+/* Last resort: drop the import and give the guest an ordinary texture of
+ * the same size and format, so its context keeps working. The guest then
+ * sees black (or old) content for this buffer instead of a hang. */
+static void winq_memobj_import_dummy(struct vrend_resource *gr,
+                                     GLenum internalformat,
+                                     GLsizei width, GLsizei height)
+{
+   glDeleteTextures(1, &gr->gl_id);
+   glDeleteMemoryObjectsEXT(1, &gr->memobj);
+   gr->memobj = 0;
+   gr->storage_bits &= ~VREND_STORAGE_GL_MEMOBJ;
+   gr->is_imported = false;
+
+   glGenTextures(1, &gr->gl_id);
+   glBindTexture(gr->target, gr->gl_id);
+   if (has_feature(feat_texture_storage))
+      glTexStorage2D(gr->target, 1, internalformat, width, height);
+   else
+      glTexImage2D(gr->target, 0, internalformat, width, height, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glBindTexture(gr->target, 0);
+   winq_gl_drain_errors();
+}
+#endif /* _WIN32 */
+
 int
 vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
                                       uint32_t res_id,
@@ -13567,6 +13686,8 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
             return EINVAL;
          }
 
+         /* errors from here on are ours, not the guest's */
+         winq_gl_drain_errors();
          glCreateMemoryObjectsEXT(1, &mem_object);
          GLint params = GL_TRUE;
          glMemoryObjectParameterivEXT(mem_object,
@@ -13605,6 +13726,27 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
          glTexStorageMem2DEXT(gr->target, 1, internalformat, width, height, mem_object, 0);
          glBindTexture(gr->target, 0);
          gr->is_imported = true;
+#ifdef _WIN32
+         {
+            GLenum err = winq_gl_drain_errors();
+            if (winq_import_dbg())
+               fprintf(stderr, "[importdbg] ctx %d res %u fmt %u %dx%d internalformat 0x%x "
+                       "map_size %llu: gl error 0x%x\n", ctx->ctx_id, res_id,
+                       gr->base.format, width, height, internalformat,
+                       (unsigned long long)res->map_size, err);
+            if (err != GL_NO_ERROR &&
+                !winq_memobj_view_import(gr, internalformat, width, height)) {
+               static bool warned;
+               if (!warned || winq_import_dbg())
+                  virgl_error("%s: host GL can't use the shared buffer for res %u "
+                              "(format %u, GL 0x%x, error 0x%x); the guest gets a blank "
+                              "texture instead\n", __func__, res_id, gr->base.format,
+                              internalformat, err);
+               warned = true;
+               winq_memobj_import_dummy(gr, internalformat, width, height);
+            }
+         }
+#endif
       }
       res->pipe_resource = &gr->base;
    }
