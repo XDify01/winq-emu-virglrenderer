@@ -24,6 +24,7 @@ static inline int getpagesize(void) {
 
 #include "vkr_device_memory_gen.h"
 #include "vkr_physical_device.h"
+#include "vkr_allocator.h"
 
 #ifdef _WIN32
 /*
@@ -38,6 +39,8 @@ struct vkr_win32_export_entry {
    uint32_t memory_type_index;
    uint64_t allocation_size;
    uint8_t luid[VK_LUID_SIZE]; /* exporting GPU */
+   uint8_t uuid[VK_UUID_SIZE];
+   uint32_t property_flags;
    bool luid_valid;
    bool dedicated;
 };
@@ -85,6 +88,8 @@ vkr_win32_export_record(const struct vkr_device_memory *mem, HANDLE handle)
       struct vkr_win32_export_entry *e = &vkr_win32_exports[vkr_win32_export_count - 1];
       e->luid_valid = pdev->id_properties.deviceLUIDValid;
       e->dedicated = mem->dedicated;
+      e->property_flags = mem->property_flags;
+      memcpy(e->uuid, pdev->id_properties.deviceUUID, VK_UUID_SIZE);
       memcpy(e->luid, pdev->id_properties.deviceLUID, VK_LUID_SIZE);
       ref = NULL;
    }
@@ -118,7 +123,9 @@ vkr_win32_export_lookup(HANDLE handle,
                         const struct vkr_physical_device *importer,
                         uint32_t *out_type,
                         uint64_t *out_size,
-                        bool *out_dedicated)
+                        bool *out_dedicated,
+                        uint8_t *out_uuid,
+                        uint32_t *out_props)
 {
    int found = 0;
    AcquireSRWLockShared(&vkr_win32_export_lock);
@@ -129,6 +136,10 @@ vkr_win32_export_lookup(HANDLE handle,
          *out_size = e->allocation_size;
          if (out_dedicated)
             *out_dedicated = e->dedicated;
+         if (out_uuid)
+            memcpy(out_uuid, e->uuid, VK_UUID_SIZE);
+         if (out_props)
+            *out_props = e->property_flags;
          found = 1;
          if (importer && e->luid_valid && importer->id_properties.deviceLUIDValid &&
              memcmp(e->luid, importer->id_properties.deviceLUID, VK_LUID_SIZE)) {
@@ -136,7 +147,7 @@ vkr_win32_export_lookup(HANDLE handle,
             if (winq_dbg_enabled()) {
                const uint8_t *a = e->luid, *b = importer->id_properties.deviceLUID;
                fprintf(stderr,
-                       "[importdbg] venus: cross-GPU import refused (exporter luid "
+                       "[importdbg] venus: cross-GPU import (exporter luid "
                        "%02x%02x%02x%02x%02x%02x%02x%02x, importer \"%s\" luid "
                        "%02x%02x%02x%02x%02x%02x%02x%02x)\n",
                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
@@ -150,6 +161,208 @@ vkr_win32_export_lookup(HANDLE handle,
    }
    ReleaseSRWLockShared(&vkr_win32_export_lock);
    return found;
+}
+
+/*
+ * Cross-GPU imports. A Win32 handle exported on one GPU cannot be imported
+ * on another, but the guest's vkAllocateMemory gets no reply, so failing the
+ * import leaves the memory object missing and the next use of it is a fatal
+ * CS error (the guest compositor dies). Instead, allocate host-visible memory
+ * on the importer and keep it in sync with the exporter's memory through a
+ * CPU view of it opened on the exporting GPU.
+ *
+ * Direction is decided per sync: if the importer changed the mirror since
+ * the last sync, its contents are pushed to the exporter; otherwise the
+ * exporter's contents are pulled in. Pulls are held off for a while after a
+ * push so an importer that renders into the mirror isn't overwritten.
+ */
+struct vkr_win32_mirror {
+   struct list_head head;
+   struct vkr_device_memory *mem;
+   struct vkr_device *importer;
+   uint8_t exporter_uuid[VK_UUID_SIZE];
+   void *view;
+   uint8_t *src; /* exporter memory, through the view */
+   uint8_t *dst; /* importer memory, mapped */
+   uint8_t *snap; /* dst as of the last sync */
+   uint64_t size;
+   bool src_writable;
+   uint32_t quiet; /* syncs left before pulls resume after a push */
+   uint64_t pulls, pushes;
+};
+
+#define VKR_WIN32_MIRROR_QUIET 16
+
+static struct list_head vkr_win32_mirrors = { &vkr_win32_mirrors, &vkr_win32_mirrors };
+static SRWLOCK vkr_win32_mirror_lock = SRWLOCK_INIT;
+
+static void
+vkr_win32_mirror_log(const struct vkr_win32_mirror *m, const char *what)
+{
+   if (!winq_dbg_enabled())
+      return;
+   const uint64_t n = m->pulls + m->pushes;
+   if (n > 8 && (n & (n - 1)))
+      return;
+   fprintf(stderr, "[importdbg] mirror %p %s (pulls %llu pushes %llu size %llu)\n",
+           (const void *)m, what, (unsigned long long)m->pulls,
+           (unsigned long long)m->pushes, (unsigned long long)m->size);
+   fflush(stderr);
+}
+
+/* caller holds vkr_win32_mirror_lock */
+static void
+vkr_win32_mirror_push_if_changed(struct vkr_win32_mirror *m)
+{
+   if (!memcmp(m->dst, m->snap, m->size))
+      return;
+   memcpy(m->snap, m->dst, m->size);
+   m->quiet = VKR_WIN32_MIRROR_QUIET;
+   if (!m->src_writable) {
+      vkr_win32_mirror_log(m, "changed, exporter not writable");
+      return;
+   }
+   memcpy(m->src, m->snap, m->size);
+   m->pushes++;
+   vkr_win32_mirror_log(m, "push");
+}
+
+void
+vkr_device_memory_win32_sync_mirrors(struct vkr_device *dev)
+{
+   if (list_is_empty(&vkr_win32_mirrors))
+      return;
+
+   const uint8_t *uuid = dev->physical_device->id_properties.deviceUUID;
+   AcquireSRWLockExclusive(&vkr_win32_mirror_lock);
+   list_for_each_entry (struct vkr_win32_mirror, m, &vkr_win32_mirrors, head) {
+      if (m->importer == dev) {
+         if (memcmp(m->dst, m->snap, m->size)) {
+            vkr_win32_mirror_push_if_changed(m);
+         } else if (m->quiet) {
+            m->quiet--;
+         } else {
+            vkr_allocator_cpu_view_refresh(m->view);
+            memcpy(m->dst, m->src, m->size);
+            memcpy(m->snap, m->dst, m->size);
+            m->pulls++;
+            vkr_win32_mirror_log(m, "pull");
+         }
+      } else if (!memcmp(m->exporter_uuid, uuid, VK_UUID_SIZE)) {
+         /* the exporter's GPU is about to run work: hand it what the
+          * importer rendered */
+         vkr_win32_mirror_push_if_changed(m);
+      }
+   }
+   ReleaseSRWLockExclusive(&vkr_win32_mirror_lock);
+}
+
+static struct vkr_win32_mirror *
+vkr_win32_mirror_create(struct vkr_device *dev,
+                        struct vkr_device_memory *mem,
+                        void *view,
+                        void *src,
+                        uint64_t src_size,
+                        const uint8_t *exporter_uuid,
+                        uint32_t exporter_props)
+{
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   void *dst = NULL;
+   if (vk->MapMemory(dev->base.handle.device, mem->base.handle.device_memory, 0,
+                     VK_WHOLE_SIZE, 0, &dst) != VK_SUCCESS)
+      return NULL;
+
+   struct vkr_win32_mirror *m = calloc(1, sizeof(*m));
+   if (m)
+      m->size = MIN2(src_size, mem->allocation_size);
+   if (m)
+      m->snap = malloc(m->size);
+   if (!m || !m->snap) {
+      free(m);
+      vk->UnmapMemory(dev->base.handle.device, mem->base.handle.device_memory);
+      return NULL;
+   }
+
+   m->mem = mem;
+   m->importer = dev;
+   memcpy(m->exporter_uuid, exporter_uuid, VK_UUID_SIZE);
+   m->view = view;
+   m->src = src;
+   m->dst = dst;
+   m->src_writable = exporter_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+
+   vkr_allocator_cpu_view_refresh(view);
+   memcpy(m->dst, m->src, m->size);
+   memcpy(m->snap, m->dst, m->size);
+
+   AcquireSRWLockExclusive(&vkr_win32_mirror_lock);
+   list_addtail(&m->head, &vkr_win32_mirrors);
+   ReleaseSRWLockExclusive(&vkr_win32_mirror_lock);
+   return m;
+}
+
+static void
+vkr_win32_mirror_destroy(struct vkr_win32_mirror *m)
+{
+   AcquireSRWLockExclusive(&vkr_win32_mirror_lock);
+   list_del(&m->head);
+   ReleaseSRWLockExclusive(&vkr_win32_mirror_lock);
+
+   if (winq_dbg_enabled()) {
+      fprintf(stderr, "[importdbg] mirror %p freed (pulls %llu pushes %llu)\n", (void *)m,
+              (unsigned long long)m->pulls, (unsigned long long)m->pushes);
+      fflush(stderr);
+   }
+   vkr_allocator_cpu_view_destroy(m->view);
+   free(m->snap);
+   free(m);
+}
+
+/* A host-visible coherent type of the importer: the guest's pick if it is
+ * one, else preferably cached (the CPU reads the mirror on every sync).
+ */
+static int
+vkr_win32_mirror_pick_type(const struct vkr_physical_device *pdev, uint32_t preferred)
+{
+   const VkPhysicalDeviceMemoryProperties *props = &pdev->memory_properties;
+   const VkMemoryPropertyFlags need =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   if (preferred < props->memoryTypeCount &&
+       (props->memoryTypes[preferred].propertyFlags & need) == need)
+      return preferred;
+
+   int best = -1, best_score = -1;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags f = props->memoryTypes[i].propertyFlags;
+      if ((f & need) != need || (f & VK_MEMORY_PROPERTY_PROTECTED_BIT))
+         continue;
+      const int score = ((f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 2 : 0) +
+                        ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 1 : 0);
+      if (score > best_score) {
+         best = i;
+         best_score = score;
+      }
+   }
+   return best;
+}
+
+static uint32_t
+vkr_win32_mirror_type_bits(const struct vkr_physical_device *pdev)
+{
+   const VkPhysicalDeviceMemoryProperties *props = &pdev->memory_properties;
+   const VkMemoryPropertyFlags need =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t bits = 0, cached = 0;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags f = props->memoryTypes[i].propertyFlags;
+      if ((f & need) == need && !(f & VK_MEMORY_PROPERTY_PROTECTED_BIT)) {
+         bits |= 1u << i;
+         if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+            cached |= 1u << i;
+      }
+   }
+   /* steer the guest to cached types when there are some */
+   return cached ? cached : bits;
 }
 #endif /* _WIN32 */
 
@@ -473,6 +686,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    VkImportMemoryWin32HandleInfoKHR local_import_win32_info = {
       .handle = INVALID_HANDLE_VALUE,
    };
+   bool cross_gpu = false;
+   void *cross_view = NULL;
+   void *cross_src = NULL;
+   uint64_t cross_src_size = 0;
+   uint8_t exp_uuid[VK_UUID_SIZE] = { 0 };
+   uint32_t exp_props = 0;
 #endif
    const void *import_info = NULL;
    VkImportMemoryResourceInfoMESA *res_info = NULL;
@@ -504,12 +723,32 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
          bool exp_dedicated = false;
          const int exp_found =
             vkr_win32_export_lookup(local_import_win32_info.handle, physical_dev, &exp_type,
-                                    &exp_size, &exp_dedicated);
+                                    &exp_size, &exp_dedicated, exp_uuid, &exp_props);
          if (exp_found < 0) {
-            /* exported on another GPU: the handle cannot be imported here */
+            /* Exported on another GPU: the handle cannot be imported here.
+             * The guest gets no reply to this call, so it must not fail.
+             * Allocate local host-visible memory instead and mirror the
+             * exporter's memory into it on the CPU.
+             */
+            cross_gpu = true;
+            cross_view = vkr_allocator_cpu_view_create_win32(
+               local_import_win32_info.handle, exp_uuid, exp_type, exp_size, &cross_src,
+               &cross_src_size);
             CloseHandle(local_import_win32_info.handle);
-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-            return;
+            local_import_win32_info.handle = INVALID_HANDLE_VALUE;
+            prev_of_res_info->pNext = local_import_win32_info.pNext;
+
+            const int t = vkr_win32_mirror_pick_type(physical_dev, mem_type_index);
+            if (t >= 0) {
+               mem_type_index = t;
+               alloc_info->memoryTypeIndex = t;
+            } else if (cross_view) {
+               /* nothing to map: plain allocation, no mirror */
+               vkr_allocator_cpu_view_destroy(cross_view);
+               cross_view = NULL;
+            }
+            if (alloc_info->allocationSize < exp_size)
+               alloc_info->allocationSize = exp_size;
          }
          if (exp_found > 0) {
             if (winq_dbg_enabled())
@@ -547,7 +786,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
             }
             if (strip)
                prev_ded->pNext = imp_ded->pNext;
-         } else {
+         } else if (exp_found == 0) {
             if (winq_dbg_enabled())
                fprintf(stderr, "[blobdbg] alloc import: exporter not found for handle\n");
             fflush(stderr);
@@ -748,6 +987,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       if (local_import_win32_info.handle &&
           local_import_win32_info.handle != INVALID_HANDLE_VALUE)
          CloseHandle(local_import_win32_info.handle);
+      if (cross_view)
+         vkr_allocator_cpu_view_destroy(cross_view);
 #endif
       if (gbm_bo)
          vkr_gbm_bo_destroy(gbm_bo);
@@ -763,6 +1004,27 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    mem->gbm_bo = gbm_bo;
    mem->allocation_size = alloc_info->allocationSize;
    mem->memory_type_index = mem_type_index;
+
+#ifdef _WIN32
+   mem->winq_imported = res_info != NULL;
+   if (cross_gpu) {
+      if (cross_view) {
+         mem->winq_mirror = vkr_win32_mirror_create(dev, mem, cross_view, cross_src,
+                                                    cross_src_size, exp_uuid, exp_props);
+         if (!mem->winq_mirror)
+            vkr_allocator_cpu_view_destroy(cross_view);
+      }
+      if (winq_dbg_enabled()) {
+         fprintf(stderr,
+                 "[importdbg] venus: cross-GPU import %s: type %u size %" PRIu64
+                 " exporter size %" PRIu64 " exporter writable %d\n",
+                 mem->winq_mirror ? "mirrored" : "dummy (no copy)", mem_type_index,
+                 (uint64_t)mem->allocation_size, (uint64_t)cross_src_size,
+                 (int)!!(exp_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+         fflush(stderr);
+      }
+   }
+#endif
 }
 
 static void
@@ -826,12 +1088,21 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
    int exp_found = 0;
    if (res->fd_type == VIRGL_RESOURCE_FD_DMABUF || res->fd_type == VIRGL_RESOURCE_FD_OPAQUE)
       exp_found = vkr_win32_export_lookup(os_get_win32_handle_from_fd(res->u.fd),
-                                          dev->physical_device, &exp_type, &exp_size, NULL);
+                                          dev->physical_device, &exp_type, &exp_size, NULL,
+                                          NULL, NULL);
    if (exp_found < 0) {
-      /* Exported on another GPU. Answering with the exporter's memory type
-       * index would point the guest at an unrelated (or missing) type here.
+      /* Exported on another GPU. The import will be mirrored in local
+       * host-visible memory (see vkr_dispatch_vkAllocateMemory), so offer
+       * those types, not the exporter's index.
        */
-      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      args->ret = VK_SUCCESS;
+      args->pMemoryResourceProperties->memoryTypeBits =
+         vkr_win32_mirror_type_bits(dev->physical_device);
+      VkMemoryResourceAllocationSizePropertiesMESA *size_props =
+         vkr_find_struct(args->pMemoryResourceProperties->pNext,
+                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
+      if (size_props)
+         size_props->allocationSize = exp_size;
       return;
    }
    if (exp_found > 0) {
@@ -913,6 +1184,10 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
 #ifdef _WIN32
    if (mem->exported)
       vkr_win32_export_forget(mem);
+   if (mem->winq_mirror) {
+      vkr_win32_mirror_destroy(mem->winq_mirror);
+      mem->winq_mirror = NULL;
+   }
 #endif
    if (mem->gbm_bo)
       vkr_gbm_bo_destroy(mem->gbm_bo);

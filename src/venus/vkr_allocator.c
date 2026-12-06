@@ -139,6 +139,18 @@ static struct vkr_allocator {
 
 static bool vkr_allocator_initialized;
 
+#ifdef _WIN32
+/* WINQ: cpu views are used from the vrend thread and from Venus context
+ * threads; this guards the cpu_views list, lazy init from those paths and
+ * the allocator queues used for shadow readbacks. */
+static SRWLOCK vkr_allocator_view_lock = SRWLOCK_INIT;
+#define VIEW_LOCK() AcquireSRWLockExclusive(&vkr_allocator_view_lock)
+#define VIEW_UNLOCK() ReleaseSRWLockExclusive(&vkr_allocator_view_lock)
+#else
+#define VIEW_LOCK() ((void)0)
+#define VIEW_UNLOCK() ((void)0)
+#endif
+
 static void
 vkr_allocator_free_memory(struct vkr_opaque_fd_mem_info *mem_info)
 {
@@ -483,7 +495,7 @@ vkr_allocator_find_dev_idx(VkDevice dev)
 }
 
 static int
-vkr_allocator_shadow_readback(struct vkr_opaque_fd_mem_info *m)
+vkr_allocator_shadow_readback_locked(struct vkr_opaque_fd_mem_info *m)
 {
    struct vkr_dev_proc_table *vk = m->vk;
 
@@ -516,6 +528,15 @@ vkr_allocator_shadow_readback(struct vkr_opaque_fd_mem_info *m)
       return -EINVAL;
    }
    return 0;
+}
+
+static int
+vkr_allocator_shadow_readback(struct vkr_opaque_fd_mem_info *m)
+{
+   VIEW_LOCK();
+   const int ret = vkr_allocator_shadow_readback_locked(m);
+   VIEW_UNLOCK();
+   return ret;
 }
 
 static int
@@ -606,7 +627,7 @@ vkr_allocator_shadow_setup(struct vkr_opaque_fd_mem_info *m, void **ptr)
    if (winq_dbg_enabled())
       fprintf(stderr, "[blobdbg] allocator: shadow copy ready res %u size %llu\n",
            m->res_id, (unsigned long long)m->size);
-   return vkr_allocator_shadow_readback(m);
+   return vkr_allocator_shadow_readback_locked(m);
 }
 #endif
 
@@ -628,7 +649,10 @@ vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out
    void *ptr;
 #ifdef _WIN32
    if (mem_info->shadow) {
-      if (vkr_allocator_shadow_setup(mem_info, &ptr)) {
+      VIEW_LOCK();
+      const int setup_ret = vkr_allocator_shadow_setup(mem_info, &ptr);
+      VIEW_UNLOCK();
+      if (setup_ret) {
          vkr_allocator_free_memory(mem_info);
          return -EINVAL;
       }
@@ -698,8 +722,10 @@ vkr_allocator_resource_readback(struct virgl_resource *res)
 #endif
 }
 
-void *
-vkr_allocator_cpu_view_create(struct virgl_resource *res, void **map, uint64_t *out_size)
+static void *
+vkr_allocator_cpu_view_create_locked(struct virgl_resource *res,
+                                     void **map,
+                                     uint64_t *out_size)
 {
    if (!vkr_allocator_initialized) {
       if (vkr_allocator_init())
@@ -742,6 +768,111 @@ vkr_allocator_cpu_view_create(struct virgl_resource *res, void **map, uint64_t *
    return mem_info;
 }
 
+void *
+vkr_allocator_cpu_view_create(struct virgl_resource *res, void **map, uint64_t *out_size)
+{
+   VIEW_LOCK();
+   void *view = vkr_allocator_cpu_view_create_locked(res, map, out_size);
+   VIEW_UNLOCK();
+   return view;
+}
+
+#ifdef _WIN32
+void *
+vkr_allocator_cpu_view_create_win32(void *handle,
+                                    const uint8_t *device_uuid,
+                                    uint32_t memory_type_index,
+                                    uint64_t size,
+                                    void **map,
+                                    uint64_t *out_size)
+{
+   VIEW_LOCK();
+   struct vkr_opaque_fd_mem_info *mem_info = NULL;
+   HANDLE dup_handle = NULL;
+
+   if (!vkr_allocator_initialized) {
+      if (vkr_allocator_init())
+         goto fail;
+      vkr_allocator_initialized = true;
+   }
+
+   uint32_t idx = VKR_ALLOCATOR_MAX_DEVICE_COUNT;
+   for (uint32_t i = 0; i < vkr_allocator.device_count; i++) {
+      if (!memcmp(vkr_allocator.device_uuids[i], device_uuid, VK_UUID_SIZE)) {
+         idx = i;
+         break;
+      }
+   }
+   if (idx == VKR_ALLOCATOR_MAX_DEVICE_COUNT || !vkr_allocator.devices[idx] ||
+       memory_type_index >= vkr_allocator.mem_props[idx].memoryTypeCount)
+      goto fail;
+
+   if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)handle, GetCurrentProcess(),
+                        &dup_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+      goto fail;
+
+   struct vkr_dev_proc_table *vk = &vkr_allocator.proc_tables[idx];
+   VkDevice dev_handle = vkr_allocator.devices[idx];
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext =
+         &(VkImportMemoryWin32HandleInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+            .handle = dup_handle,
+         },
+      .allocationSize = size,
+      .memoryTypeIndex = memory_type_index,
+   };
+   VkDeviceMemory mem_handle;
+   VkResult r = vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle);
+   if (r != VK_SUCCESS) {
+      if (winq_dbg_enabled())
+         fprintf(stderr, "[importdbg] cpu view (win32): import failed %d\n", r);
+      CloseHandle(dup_handle);
+      goto fail;
+   }
+   /* the driver owns the handle once the import succeeded */
+
+   mem_info = calloc(1, sizeof(*mem_info));
+   if (!mem_info) {
+      vk->FreeMemory(dev_handle, mem_handle, NULL);
+      goto fail;
+   }
+   mem_info->vk = vk;
+   mem_info->device = dev_handle;
+   mem_info->device_memory = mem_handle;
+   mem_info->res_id = 0;
+   mem_info->size = size;
+   mem_info->shadow = !(vkr_allocator.mem_props[idx].memoryTypes[memory_type_index]
+                           .propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+   list_addtail(&mem_info->head, &vkr_allocator.cpu_views);
+
+   void *ptr = NULL;
+   if (mem_info->shadow) {
+      if (vkr_allocator_shadow_setup(mem_info, &ptr)) {
+         vkr_allocator_free_memory(mem_info);
+         goto fail;
+      }
+   } else if (vk->MapMemory(dev_handle, mem_handle, 0, size, 0, &ptr) != VK_SUCCESS) {
+      vkr_allocator_free_memory(mem_info);
+      goto fail;
+   }
+
+   if (winq_dbg_enabled())
+      fprintf(stderr, "[importdbg] cpu view (win32): size %llu shadow %d\n",
+              (unsigned long long)size, (int)mem_info->shadow);
+   VIEW_UNLOCK();
+   *map = ptr;
+   *out_size = size;
+   return mem_info;
+
+fail:
+   VIEW_UNLOCK();
+   return NULL;
+}
+#endif
+
 int
 vkr_allocator_cpu_view_refresh(void *view)
 {
@@ -760,10 +891,12 @@ vkr_allocator_cpu_view_destroy(void *view)
 {
    if (!vkr_allocator_initialized || !view)
       return;
+   VIEW_LOCK();
    list_for_each_entry_safe (struct vkr_opaque_fd_mem_info, mem_info, &vkr_allocator.cpu_views, head) {
       if (mem_info == view) {
          vkr_allocator_free_memory(mem_info);
-         return;
+         break;
       }
    }
+   VIEW_UNLOCK();
 }

@@ -53,6 +53,19 @@ vkr_allocator_cpu_view_refresh(void *view);
 void
 vkr_allocator_cpu_view_destroy(void *view);
 
+#ifdef _WIN32
+/* WINQ: the same view, opened from an exported Win32 handle (not closed or
+ * kept by the call) on the GPU whose deviceUUID is given. Safe to call from
+ * any thread. */
+void *
+vkr_allocator_cpu_view_create_win32(void *handle,
+                                    const uint8_t *device_uuid,
+                                    uint32_t memory_type_index,
+                                    uint64_t size,
+                                    void **map,
+                                    uint64_t *out_size);
+#endif
+
 #else /* ENABLE_VENUS */
 
 #include "util/macros.h"

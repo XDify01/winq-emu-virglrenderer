@@ -16,6 +16,7 @@
 #include "vkr_context.h"
 #include "vkr_physical_device.h"
 #include "vkr_queue_gen.h"
+#include "vkr_device_memory.h"
 #include "winq_dbg.h"
 
 #define WINQ_LOST(what, ctx, dev, r)                                                      \
@@ -489,6 +490,8 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
 
    vn_replace_vkQueueSubmit_args_handle(args);
 
+   vkr_device_memory_win32_sync_mirrors(queue->device);
+
    mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
@@ -543,6 +546,8 @@ vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
 
    const bool has_fence = args->fence != VK_NULL_HANDLE;
    vn_replace_vkQueueSubmit2_args_handle(args);
+
+   vkr_device_memory_win32_sync_mirrors(queue->device);
 
    mtx_lock(&queue->vk_mutex);
    args->ret =

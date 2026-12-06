@@ -8,7 +8,9 @@
 #include "vkr_image_gen.h"
 #include "vkr_device.h"
 #include "vkr_physical_device.h"
+#include "vkr_device_memory.h"
 #include "winq_dbg.h"
+#include <inttypes.h>
 #include <stdio.h>
 
 #ifndef DRM_FORMAT_MOD_LINEAR
@@ -84,6 +86,24 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
 #ifdef _WIN32
    if (img && shim_linear)
       img->dma_buf_shim_linear = true;
+   if (img) {
+      const VkImageCreateInfo *info = args->pCreateInfo;
+      const VkExternalMemoryImageCreateInfo *ext =
+         vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+      if (ext && ext->handleTypes) {
+         img->winq_external = true;
+         img->winq_format = info->format;
+         img->winq_extent = info->extent;
+         /* vkr_win32_shim forces external images LINEAR on the host */
+         img->winq_tiling = winq_external_tiling_optimal() ? info->tiling
+                                                           : VK_IMAGE_TILING_LINEAR;
+         img->winq_usage = info->usage;
+         img->winq_flags = info->flags;
+         img->winq_mips = info->mipLevels;
+         img->winq_layers = info->arrayLayers;
+         img->winq_samples = info->samples;
+      }
+   }
 #else
    (void)img;
 #endif
@@ -148,16 +168,68 @@ vkr_dispatch_vkGetImageSparseMemoryRequirements2(
                                          args->pSparseMemoryRequirements);
 }
 
+#ifdef _WIN32
+/* WINQ: log an external image bound to memory: what the image needs against
+ * what the memory is. An image needing more than an imported allocation
+ * holds makes the GPU read or write past it.
+ */
+static void
+winq_bind_log(struct vkr_device *dev,
+              const struct vkr_image *img,
+              const struct vkr_device_memory *mem,
+              VkDeviceSize offset,
+              VkResult ret)
+{
+   if (!winq_dbg_enabled() || !img || !mem)
+      return;
+   if (!img->winq_external && !mem->winq_imported && !mem->exported && !mem->winq_mirror)
+      return;
+
+   static int lines;
+   if (lines >= 200)
+      return;
+   lines++;
+
+   VkMemoryRequirements reqs = { 0 };
+   dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device,
+                                              img->base.handle.image, &reqs);
+   const bool too_small = offset + reqs.size > mem->allocation_size;
+   const bool bad_type = !(reqs.memoryTypeBits & (1u << mem->memory_type_index));
+   fprintf(stderr,
+           "[binddbg] image %ux%u fmt %d tiling %s usage 0x%x flags 0x%x mips %u layers %u "
+           "samples %u ext %d | needs size %" PRIu64 " align %" PRIu64 " types 0x%x | mem "
+           "size %" PRIu64 " off %" PRIu64 " type %u %s%s%s%s | ret %d%s%s\n",
+           img->winq_extent.width, img->winq_extent.height, (int)img->winq_format,
+           img->winq_tiling == VK_IMAGE_TILING_LINEAR ? "LINEAR" : "OPTIMAL",
+           img->winq_usage, img->winq_flags, img->winq_mips, img->winq_layers,
+           img->winq_samples, (int)img->winq_external, (uint64_t)reqs.size,
+           (uint64_t)reqs.alignment, reqs.memoryTypeBits, (uint64_t)mem->allocation_size,
+           (uint64_t)offset, mem->memory_type_index, mem->winq_imported ? "imported" : "local",
+           mem->exported ? " exported" : "", mem->winq_mirror ? " mirrored" : "",
+           mem->dedicated ? " dedicated" : "", (int)ret, too_small ? " TOO-SMALL" : "",
+           bad_type ? " BAD-TYPE" : "");
+   fflush(stderr);
+}
+#endif
+
 static void
 vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkBindImageMemory *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+#ifdef _WIN32
+   const struct vkr_image *img = vkr_image_from_handle(args->image);
+   const struct vkr_device_memory *mem = vkr_device_memory_from_handle(args->memory);
+   const VkDeviceSize offset = args->memoryOffset;
+#endif
 
    vn_replace_vkBindImageMemory_args_handle(args);
    args->ret =
       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+#ifdef _WIN32
+   winq_bind_log(dev, img, mem, offset, args->ret);
+#endif
 }
 
 static void
@@ -166,9 +238,27 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+#ifdef _WIN32
+#define WINQ_BIND_LOG_MAX 16
+   const struct vkr_image *imgs[WINQ_BIND_LOG_MAX] = { 0 };
+   const struct vkr_device_memory *mems[WINQ_BIND_LOG_MAX] = { 0 };
+   VkDeviceSize offsets[WINQ_BIND_LOG_MAX] = { 0 };
+   const uint32_t n = MIN2(args->bindInfoCount, WINQ_BIND_LOG_MAX);
+   if (winq_dbg_enabled()) {
+      for (uint32_t i = 0; i < n; i++) {
+         imgs[i] = vkr_image_from_handle(args->pBindInfos[i].image);
+         mems[i] = vkr_device_memory_from_handle(args->pBindInfos[i].memory);
+         offsets[i] = args->pBindInfos[i].memoryOffset;
+      }
+   }
+#endif
 
    vn_replace_vkBindImageMemory2_args_handle(args);
    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+#ifdef _WIN32
+   for (uint32_t i = 0; i < n; i++)
+      winq_bind_log(dev, imgs[i], mems[i], offsets[i], args->ret);
+#endif
 }
 
 static void

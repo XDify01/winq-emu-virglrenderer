@@ -21,6 +21,15 @@ struct vkr_image {
     * tiling), but on the host we need VK_IMAGE_ASPECT_COLOR_BIT (the
     * aspect valid for LINEAR). */
    bool dma_buf_shim_linear;
+
+   /* WINQ: create params of external images, for [binddbg] */
+   bool winq_external;
+   VkFormat winq_format;
+   VkExtent3D winq_extent;
+   VkImageTiling winq_tiling; /* as created on the host */
+   VkImageUsageFlags winq_usage;
+   VkImageCreateFlags winq_flags;
+   uint32_t winq_mips, winq_layers, winq_samples;
 #endif
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)

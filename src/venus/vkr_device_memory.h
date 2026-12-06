@@ -33,6 +33,14 @@ struct vkr_device_memory {
    bool dedicated;
 
    bool exported;
+
+#ifdef _WIN32
+   /* WINQ: set when a Win32 import from another GPU was replaced by a local
+    * host-visible allocation kept in sync on the CPU (see
+    * vkr_device_memory_win32_sync_mirrors). */
+   void *winq_mirror;
+   bool winq_imported;
+#endif
 };
 VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
 
@@ -47,5 +55,17 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                               uint64_t blob_size,
                               uint32_t blob_flags,
                               struct virgl_context_blob *out_blob);
+
+#ifdef _WIN32
+/* Copy cross-GPU mirrors to/from their exporter's memory. Call before a
+ * queue submit on dev. */
+void
+vkr_device_memory_win32_sync_mirrors(struct vkr_device *dev);
+#else
+static inline void
+vkr_device_memory_win32_sync_mirrors(UNUSED struct vkr_device *dev)
+{
+}
+#endif
 
 #endif /* VKR_DEVICE_MEMORY_H */
