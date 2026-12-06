@@ -8,6 +8,8 @@
 #include "vkr_image_gen.h"
 #include "vkr_device.h"
 #include "vkr_physical_device.h"
+#include "winq_dbg.h"
+#include <stdio.h>
 
 #ifndef DRM_FORMAT_MOD_LINEAR
 #define DRM_FORMAT_MOD_LINEAR 0ULL
@@ -68,7 +70,12 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
           * Chromium's VaapiVideoDecoder GL import) need the backing pixels
           * to match what they'll interpret as LINEAR — any other tiling
           * produces garbage output even if vkCreateImage itself succeeds. */
-         info->tiling = VK_IMAGE_TILING_LINEAR;
+         info->tiling = winq_external_tiling_optimal() ? VK_IMAGE_TILING_OPTIMAL
+                                                       : VK_IMAGE_TILING_LINEAR;
+         if (winq_dbg_enabled())
+            fprintf(stderr, "[importdbg] venus: shared image %ux%u format %d created %s\n",
+                    info->extent.width, info->extent.height, (int)info->format,
+                    info->tiling == VK_IMAGE_TILING_OPTIMAL ? "OPTIMAL" : "LINEAR");
       }
    }
 #endif

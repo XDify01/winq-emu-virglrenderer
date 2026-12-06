@@ -52,6 +52,7 @@
 #include "vrend_renderer.h"
 #include "vrend_blitter.h"
 #include "vrend_debug.h"
+#include "winq_dbg.h"
 #include "vrend_winsys.h"
 #include "vrend_blitter.h"
 
@@ -13420,6 +13421,33 @@ static bool winq_import_dbg(void)
    return on;
 }
 
+static GLint winq_import_tiling(void)
+{
+   return winq_external_tiling_optimal() ? GL_OPTIMAL_TILING_EXT : GL_LINEAR_TILING_EXT;
+}
+
+/* Once per process: which adapter the GL side is on, to compare with the
+ * luid in Venus' [blobdbg] alloc lines. An import only works when both are
+ * the same GPU. */
+static void winq_log_gl_device(void)
+{
+   static bool done;
+   GLubyte luid[8] = { 0 };
+   GLint node_mask = 0;
+
+   if (done || !winq_import_dbg())
+      return;
+   done = true;
+   glGetUnsignedBytevEXT(GL_DEVICE_LUID_EXT, luid);
+   glGetIntegerv(GL_DEVICE_NODE_MASK_EXT, &node_mask);
+   fprintf(stderr, "[importdbg] GL device \"%s\" luid %02x%02x%02x%02x%02x%02x%02x%02x "
+           "node mask 0x%x, import tiling %s\n",
+           (const char *)glGetString(GL_RENDERER),
+           luid[0], luid[1], luid[2], luid[3], luid[4], luid[5], luid[6], luid[7],
+           node_mask, winq_external_tiling_optimal() ? "OPTIMAL" : "LINEAR");
+   while (glGetError() != GL_NO_ERROR) {}
+}
+
 static GLenum winq_gl_drain_errors(void)
 {
    GLenum first = glGetError();
@@ -13463,7 +13491,7 @@ static bool winq_memobj_view_import(struct vrend_resource *gr,
 
    glGenTextures(1, &base);
    glBindTexture(gr->target, base);
-   glTexParameteri(gr->target, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+   glTexParameteri(gr->target, GL_TEXTURE_TILING_EXT, winq_import_tiling());
    glTexStorageMem2DEXT(gr->target, 1, storage_format, width, height,
                         gr->memobj, 0);
    glBindTexture(gr->target, 0);
@@ -13688,6 +13716,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
 
          /* errors from here on are ours, not the guest's */
          winq_gl_drain_errors();
+         winq_log_gl_device();
          glCreateMemoryObjectsEXT(1, &mem_object);
          GLint params = GL_TRUE;
          glMemoryObjectParameterivEXT(mem_object,
@@ -13722,18 +13751,28 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
          glBindTexture(gr->target, gr->gl_id);
          GLsizei width = (GLsizei)args->width;
          GLsizei height = (GLsizei)args->height;
+#ifdef _WIN32
+         glTexParameteri(gr->target, GL_TEXTURE_TILING_EXT, winq_import_tiling());
+#else
          glTexParameteri(gr->target, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+#endif
          glTexStorageMem2DEXT(gr->target, 1, internalformat, width, height, mem_object, 0);
          glBindTexture(gr->target, 0);
          gr->is_imported = true;
 #ifdef _WIN32
          {
             GLenum err = winq_gl_drain_errors();
-            if (winq_import_dbg())
+            if (winq_import_dbg()) {
+               GLint dedicated = -1;
+               glGetMemoryObjectParameterivEXT(mem_object, GL_DEDICATED_MEMORY_OBJECT_EXT,
+                                               &dedicated);
                fprintf(stderr, "[importdbg] ctx %d res %u fmt %u %dx%d internalformat 0x%x "
-                       "map_size %llu: gl error 0x%x\n", ctx->ctx_id, res_id,
-                       gr->base.format, width, height, internalformat,
-                       (unsigned long long)res->map_size, err);
+                       "map_size %llu dedicated %d tiling %s: gl error 0x%x\n", ctx->ctx_id,
+                       res_id, gr->base.format, width, height, internalformat,
+                       (unsigned long long)res->map_size, dedicated,
+                       winq_external_tiling_optimal() ? "OPTIMAL" : "LINEAR", err);
+               winq_gl_drain_errors();
+            }
             if (err != GL_NO_ERROR &&
                 !winq_memobj_view_import(gr, internalformat, width, height)) {
                static bool warned;

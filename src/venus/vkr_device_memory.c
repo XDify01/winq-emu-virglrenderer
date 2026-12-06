@@ -649,7 +649,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    if (winq_dbg_enabled())
       fprintf(stderr,
            "[blobdbg] alloc mem id %" PRIu64 " ret %d size %" PRIu64 " type %u props 0x%x "
-           "export 0x%x guest_export 0x%x import %d shim %d dmabuf_exp %d opaque_exp %d\n",
+           "export 0x%x guest_export 0x%x import %d shim %d dmabuf_exp %d opaque_exp %d "
+           "luid %02x%02x%02x%02x%02x%02x%02x%02x (valid %d)\n",
            (uint64_t)dbg_id, (int)args->ret, (uint64_t)alloc_info->allocationSize,
            mem_type_index, property_flags, export_info ? export_info->handleTypes : 0,
            guest_export_handle_types, res_info != NULL,
@@ -659,7 +660,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
            0,
 #endif
            physical_dev->is_dma_buf_fd_export_supported,
-           physical_dev->is_opaque_fd_export_supported);
+           physical_dev->is_opaque_fd_export_supported,
+           physical_dev->id_properties.deviceLUID[0], physical_dev->id_properties.deviceLUID[1],
+           physical_dev->id_properties.deviceLUID[2], physical_dev->id_properties.deviceLUID[3],
+           physical_dev->id_properties.deviceLUID[4], physical_dev->id_properties.deviceLUID[5],
+           physical_dev->id_properties.deviceLUID[6], physical_dev->id_properties.deviceLUID[7],
+           (int)physical_dev->id_properties.deviceLUIDValid);
    fflush(stderr);
    if (!mem) {
       if (local_import_info.fd >= 0)
